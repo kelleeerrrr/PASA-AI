@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../core/constants/app_constants.dart';
@@ -10,6 +11,7 @@ import '../../shared/widgets/item_card.dart';
 import '../../shared/widgets/page_header.dart';
 import '../../services/auth_service.dart';
 import '../../services/items_service.dart';
+import '../../services/recommendation_service.dart';
 import '../listings/item_details_screen.dart';
 
 class HomeTab extends StatefulWidget {
@@ -24,6 +26,15 @@ class _HomeTabState extends State<HomeTab> {
   int _type = 0;
   String? _course;
   int _year = 0;
+
+  // Recommendation state
+  List<Recommendation> _recommendations = [];
+  bool _recommendationsLoading = false;
+  String? _recommendationsError;
+  Timer? _debounceTimer;
+  String? _lastQueryForRecommendations;
+  String? _lastCourseForRecommendations;
+  String? _lastYearForRecommendations;
 
   static const _typeFilters = <ListingType?>[null, ListingType.free, ListingType.swap, ListingType.sell];
   static const _chipPadding = EdgeInsets.symmetric(horizontal: 16);
@@ -49,6 +60,130 @@ class _HomeTabState extends State<HomeTab> {
   String _greeting() {
     final first = authService.name.trim().split(RegExp(r'\s+')).first;
     return first.isEmpty ? 'Hi there' : 'Hi, $first';
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    // Load recommendations when items are available
+    if (itemsService.state == LoadState.ready) {
+      _loadRecommendations();
+    }
+    // Listen for item service changes to reload recommendations
+    itemsService.addListener(_onItemsChanged);
+    // Listen for auth service changes to reload recommendations when profile loads
+    authService.addListener(_onAuthChanged);
+  }
+
+  @override
+  void dispose() {
+    _debounceTimer?.cancel();
+    itemsService.removeListener(_onItemsChanged);
+    authService.removeListener(_onAuthChanged);
+    super.dispose();
+  }
+
+  void _onItemsChanged() {
+    debugPrint('_onItemsChanged: state=${itemsService.state}, itemsCount=${itemsService.items.length}, mounted=$mounted');
+    if (itemsService.state == LoadState.ready && mounted) {
+      _loadRecommendations();
+    } else {
+      debugPrint('_onItemsChanged: skipping (state not ready or not mounted)');
+    }
+  }
+
+  void _onAuthChanged() {
+    debugPrint('_onAuthChanged: state=${itemsService.state}, itemsCount=${itemsService.items.length}, mounted=$mounted');
+    // Reload recommendations when profile data becomes available
+    // Only load if items are ready to avoid sending empty marketplace_items
+    if (mounted && itemsService.state == LoadState.ready) {
+      _loadRecommendations();
+    } else {
+      debugPrint('_onAuthChanged: skipping (not mounted or state not ready)');
+    }
+  }
+
+  Future<void> _loadRecommendations() async {
+    debugPrint('_loadRecommendations: state=${itemsService.state}, itemsCount=${itemsService.items.length}, query=$_query');
+
+    // Skip if marketplace items are not loaded yet
+    if (itemsService.state != LoadState.ready) {
+      debugPrint('_loadRecommendations: skipping (state not ready)');
+      return;
+    }
+
+    // Skip if there are no marketplace items to send
+    if (itemsService.items.isEmpty) {
+      debugPrint('_loadRecommendations: skipping (items empty)');
+      return;
+    }
+
+    final currentQuery = _query.trim();
+    final currentCourse = authService.course;
+    final currentYear = authService.year;
+
+    // Skip if inputs haven't changed
+    if (currentQuery == _lastQueryForRecommendations &&
+        currentCourse == _lastCourseForRecommendations &&
+        currentYear == _lastYearForRecommendations) {
+      debugPrint('_loadRecommendations: skipping (inputs unchanged)');
+      return;
+    }
+
+    _lastQueryForRecommendations = currentQuery;
+    _lastCourseForRecommendations = currentCourse;
+    _lastYearForRecommendations = currentYear;
+
+    // Use a default interest if query is empty
+    final userInterest = currentQuery.isNotEmpty
+        ? currentQuery
+        : '$currentCourse $currentYear'.trim();
+
+    if (userInterest.isEmpty) {
+      debugPrint('_loadRecommendations: skipping (userInterest empty)');
+      return;
+    }
+
+    setState(() {
+      _recommendationsLoading = true;
+      _recommendationsError = null;
+    });
+
+    try {
+      debugPrint('_loadRecommendations: calling RecommendationService with ${itemsService.items.length} items');
+      final recommendations = await recommendationService.getRecommendations(
+        userInterest: userInterest,
+        userId: authService.profile?.id,
+        userCourse: currentCourse.isNotEmpty ? currentCourse : null,
+        userYear: currentYear.isNotEmpty ? currentYear : null,
+        topK: 5,
+        marketplaceItems: itemsService.items,
+      );
+
+      if (mounted) {
+        setState(() {
+          _recommendations = recommendations;
+          _recommendationsLoading = false;
+        });
+      }
+    } catch (e) {
+      debugPrint('_loadRecommendations: error - $e');
+      if (mounted) {
+        setState(() {
+          _recommendationsError = 'Could not load recommendations';
+          _recommendationsLoading = false;
+        });
+      }
+    }
+  }
+
+  void _onQueryChanged(String value) {
+    setState(() => _query = value);
+    // Debounce recommendation requests
+    _debounceTimer?.cancel();
+    _debounceTimer = Timer(const Duration(milliseconds: 500), () {
+      if (mounted) _loadRecommendations();
+    });
   }
 
   @override
@@ -78,13 +213,18 @@ class _HomeTabState extends State<HomeTab> {
                     padding: const EdgeInsets.all(16),
                     child: TextField(
                       textInputAction: TextInputAction.search,
-                      onChanged: (v) => setState(() => _query = v),
+                      onChanged: _onQueryChanged,
                       decoration: const InputDecoration(
                         labelText: 'Search items',
                         hintText: 'Textbooks, uniforms, calculators',
                         prefixIcon: Icon(Icons.search),
                       ),
                     ),
+                  ),
+                  _RecommendationSection(
+                    recommendations: _recommendations,
+                    loading: _recommendationsLoading,
+                    error: _recommendationsError,
                   ),
                   _FilterLabel('Category'),
                   ChoiceChipRow(
@@ -186,4 +326,90 @@ class _FilterLabel extends StatelessWidget {
     padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
     child: Text(label, style: Theme.of(context).textTheme.labelLarge?.copyWith(color: AppColors.inkMuted)),
   );
+}
+
+class _RecommendationSection extends StatelessWidget {
+  final List<Recommendation> recommendations;
+  final bool loading;
+  final String? error;
+
+  const _RecommendationSection({
+    required this.recommendations,
+    required this.loading,
+    this.error,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final text = Theme.of(context).textTheme;
+
+    // Don't.show anything if not loading, no recommendations, and no error
+    if (!loading && recommendations.isEmpty && error == null) {
+      return const SizedBox.shrink();
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+          child: Row(
+            children: [
+              Icon(Icons.auto_awesome, size: 20, color: AppColors.marigold),
+              const SizedBox(width: 8),
+              Text(
+                'Recommended for You',
+                style: text.titleMedium?.copyWith(fontWeight: FontWeight.w600),
+              ),
+            ],
+          ),
+        ),
+        if (loading)
+          const Padding(
+            padding: EdgeInsets.all(16),
+            child: Center(child: CircularProgressIndicator()),
+          )
+        else if (error != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+            child: Text(
+              error!,
+              style: text.bodySmall?.copyWith(color: Colors.red),
+            ),
+          )
+        else if (recommendations.isEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+            child: Text(
+              'No recommendations available yet.',
+              style: text.bodySmall?.copyWith(color: AppColors.inkMuted),
+            ),
+          )
+        else
+          SizedBox(
+            height: 220,
+            child: ListView.builder(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              itemCount: recommendations.length,
+              itemBuilder: (context, index) {
+                final rec = recommendations[index];
+                return Padding(
+                  padding: const EdgeInsets.only(right: 12),
+                  child: SizedBox(
+                    width: 160,
+                    child: ItemCard(
+                      item: rec.item,
+                      onTap: () => openItemDetails(context, rec.item),
+                      onToggleSave: () => toggleSave(context, rec.item),
+                      photoHeight: 120,
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+      ],
+    );
+  }
 }

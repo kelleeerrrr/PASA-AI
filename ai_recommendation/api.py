@@ -4,6 +4,7 @@ Provides REST API endpoints for item recommendations.
 """
 
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import List, Optional
 from enum import Enum
@@ -16,6 +17,16 @@ app = FastAPI(
     title="PASA Recommendation API",
     description="AI-based item recommendations using TF-IDF and cosine similarity",
     version="1.0.0"
+)
+
+# Add CORS middleware for local development
+# Allows Flutter web app to make requests to this API
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # For local development only
+    allow_methods=["*"],
+    allow_headers=["*"],
+    allow_credentials=False,  # Must be False when using wildcard origins
 )
 
 
