@@ -41,7 +41,7 @@ Buy it, swap it, or get it for free, straight from a classmate.
 - [API Integration](#api-integration)
 - [How to Run the AI System](#how-to-run-the-ai-system)
 - [Testing and Verification](#testing-and-verification)
-- [Results and Discussion](#results-and-discussion)
+- [Evaluation and Results](#evaluation-and-results)
 - [Limitations and Future Improvements](#limitations-and-future-improvements)
 - [References](#references)
 - [About the Original PASA Application](#about-the-original-pasa-application)
@@ -714,39 +714,194 @@ The integration verification verifies:
 
 ---
 
-## Results and Discussion
+## Evaluation and Results
 
-### Successfully Implemented Components
+### Evaluation Methodology
 
-1. **SBERT-based Semantic Embedding Generation**
-   - The system successfully generates 384-dimensional embeddings from listing titles and descriptions
-   - User queries, interests, and viewing history are encoded in the same embedding space
-   - Embeddings capture semantic meaning beyond simple keyword matching
+The PASA-AI recommendation system was evaluated using two approaches:
 
-2. **Semantic Similarity Ranking**
-   - Cosine similarity correctly measures semantic relatedness between embeddings
-   - Items with conceptually related descriptions receive higher similarity scores
-   - Ranking produces meaningful orderings of recommendations
+1. **Category-based proxy evaluation** - Using the original 8-item sample dataset with category-based relevance
+2. **Manual relevance evaluation** - Using a 30-item synthetic evaluation catalog with manually reviewed relevance judgments
 
-3. **Personalized Recommendation Integration**
-   - The home screen "Recommended for You" section successfully displays SBERT-based recommendations
-   - Multiple signals (search, interests, history, viewed items) are combined with appropriate weights
-   - Category, course, and year boosts are applied correctly
-   - Fallback behavior ensures recommendations are always provided
+The manual relevance evaluation provides more meaningful metrics, as it uses graded relevance judgments rather than simple category matching.
 
-4. **Similar-Item Discovery Integration**
-   - The listing details "Similar Items" section successfully displays semantically related items
-   - Category filtering restricts results to the same category
-   - The reference item is correctly excluded from results
+**Important:** The evaluation catalog contains synthetic listings created specifically for evaluation. These are NOT real marketplace data from actual users. The relevance judgments were manually created by the project team and are NOT derived from actual user behavior (clicks, saves, purchases).
 
-5. **Flutter-to-FastAPI Communication**
-   - HTTP requests are successfully sent from Flutter to the Python backend
-   - JSON payloads are correctly formatted and parsed
-   - API responses are correctly processed and displayed in the Flutter UI
+### Evaluation Dataset
 
-6. **Passing Backend Tests**
-   - All 24 automated tests pass, confirming correct implementation of recommendation logic
-   - Tests cover edge cases, filtering, boosts, and fallback behavior
+#### Synthetic Evaluation Catalog
+
+- **Size:** 30 items (created for evaluation purposes)
+- **Categories:** Textbooks (8), Drafting tools (5), Calculators (4), Lab gowns (3), Uniforms (3), School supplies (3), Additional CS textbooks (4)
+- **Relevance Scale:** 3-point scale
+  - 0 = Not relevant
+  - 1 = Partially relevant
+  - 2 = Highly relevant
+- **Queries:** 7 realistic student marketplace searches:
+  1. "calculus textbook"
+  2. "scientific calculator"
+  3. "drafting tools engineering drawing"
+  4. "laboratory gown lab coat"
+  5. "PE uniform physical education"
+  6. "computer science programming textbook"
+  7. "school supplies notebooks pens"
+
+#### Relevance Labeling Procedure
+
+For each query-item pair, the project team assigned relevance scores based on:
+- **Highly relevant (2):** Direct match to query intent (e.g., "Calculus Early Transcendentals" for "calculus textbook")
+- **Partially relevant (1):** Related but not direct match (e.g., "Engineering Mathematics" for "calculus textbook" - contains calculus content but is broader)
+- **Not relevant (0):** Unrelated to query (e.g., "Lab gown" for "calculus textbook")
+
+Each judgment includes a documented reason explaining the relevance decision.
+
+### Metric Definitions
+
+#### Precision@K
+```
+Precision@K = (Number of relevant items in top K) / K
+```
+Measures what fraction of the top K recommendations are relevant.
+
+#### Recall@K
+```
+Recall@K = (Number of relevant items in top K) / (Total relevant items in catalog)
+```
+Measures what fraction of all relevant items appear in the top K recommendations.
+
+#### F1@K
+```
+F1@K = 2 * (Precision@K * Recall@K) / (Precision@K + Recall@K)
+```
+Harmonic mean of precision and recall. Balances the two metrics.
+
+#### Hit Rate@K
+```
+Hit Rate@K = 1 if at least one relevant item appears in top K, else 0
+```
+Binary metric indicating whether the recommendation list contains any relevant items.
+
+#### NDCG@K (Normalized Discounted Cumulative Gain)
+```
+DCG@K = sum(relevance_i / log2(i + 1)) for i in 1..K
+IDCG@K = DCG@K with ideal ranking (relevance sorted descending)
+NDCG@K = DCG@K / IDCG@K
+```
+Measures ranking quality with graded relevance. Higher relevance items should appear earlier in the list. NDCG ranges from 0 to 1, with 1 being perfect ranking.
+
+**Important:** NDCG measures ranking quality (whether highly relevant items appear near the top), not recommendation accuracy or user satisfaction. A high NDCG score indicates good ranking, but does not guarantee that users will find the recommendations useful.
+
+#### Catalog Coverage
+```
+Coverage = (Number of distinct items recommended with similarity > 0) / (Total items in catalog)
+```
+Measures what fraction of the catalog is recommended across all queries.
+
+### Evaluation Results
+
+#### Manual Relevance Evaluation (Primary Results)
+
+**Dataset:** 30 synthetic items  
+**Queries:** 7  
+**Relevance:** Manual project team judgments (graded 0-2)  
+**Random Seed:** 42 (for reproducibility)
+
+| Metric | Value @5 | Value @10 |
+|--------|---------|----------|
+| Precision | 0.7429 | 0.4857 |
+| Recall | 0.7687 | 0.9286 |
+| F1 | 0.7300 | 0.6188 |
+| Hit Rate | 1.0000 | 1.0000 |
+| NDCG | 0.9079 | 0.9493 |
+| Coverage | 100.00% | - |
+| Execution Time | 0.0354s avg | - |
+
+**Per-Query Results:**
+
+| Query | Precision@5 | Recall@5 | F1@5 | Hit Rate@5 | NDCG@5 |
+|-------|-------------|---------|------|------------|---------|
+| calculus textbook | 1.0000 | 0.7143 | 0.8333 | 1.0000 | 1.0000 |
+| scientific calculator | 0.8000 | 1.0000 | 0.8889 | 1.0000 | 1.0000 |
+| drafting tools engineering drawing | 0.8000 | 0.6667 | 0.7273 | 1.0000 | 0.8516 |
+| laboratory gown lab coat | 0.6000 | 1.0000 | 0.7500 | 1.0000 | 1.0000 |
+| PE uniform physical education | 0.6000 | 1.0000 | 0.7500 | 1.0000 | 1.0000 |
+| computer science programming textbook | 0.8000 | 0.5000 | 0.6154 | 1.0000 | 0.6918 |
+| school supplies notebooks pens | 0.6000 | 0.5000 | 0.5455 | 1.0000 | 0.8118 |
+
+#### Category-based Proxy Evaluation (Preserved for Comparison)
+
+**Dataset:** 8 items (original sample data)  
+**Queries:** 5  
+**Relevance:** Category-based
+
+| Metric | Value @5 | Value @10 |
+|--------|---------|----------|
+| Precision | 0.2800 | 0.1600 |
+| Recall | 0.8000 | 1.0000 |
+| F1 | 0.3778 | 0.2597 |
+| Hit Rate | 0.8000 | 1.0000 |
+| Coverage | 100.00% | - |
+| Execution Time | 0.0441s avg | - |
+
+The manual evaluation shows significantly higher precision (0.7429 vs 0.2800) because category-based relevance is overly broad (all items in a category are considered relevant). Manual relevance judgments distinguish between highly relevant, partially relevant, and not relevant.
+
+### Metric Tests
+
+The evaluation metrics (F1@K, NDCG@K, Hit Rate@K) were validated with unit tests:
+
+- **Test file:** `ai_recommendation/test_evaluation_metrics.py`
+- **Tests:** 10 total
+- **Passed:** 10/10
+- **Coverage:**
+  - F1@K: perfect ranking, no relevant, partial relevance
+  - Hit Rate@K: hit, miss
+  - NDCG@K: perfect ranking, worst ranking, no relevance, empty recommendations, fewer than K candidates
+
+### Interpretation of Results
+
+- **High NDCG@5 (0.9079):** Indicates good ranking quality - highly relevant items tend to appear near the top of recommendations
+- **Perfect hit rate (1.0000):** Every query returned at least one relevant item in top 5
+- **Reasonable precision@5 (0.7429):** About 74% of top-5 recommendations are relevant
+- **Good recall@5 (0.7687):** About 77% of relevant items appear in top 5
+- **100% catalog coverage:** All items are discoverable across queries
+- **Fast execution:** Average 0.0354s per query
+
+### Evaluation Limitations
+
+1. **Synthetic Data:** The 30-item evaluation catalog contains synthetic listings, not real marketplace data. Results may not generalize to real-world usage.
+
+2. **Subjectivity Bias:** Manual relevance judgments were created by the project team. Different evaluators may assign different scores. No inter-rater reliability measurement was conducted.
+
+3. **No User Feedback:** Relevance judgments are NOT derived from actual user behavior (clicks, saves, purchases). Real relevance requires user interaction data.
+
+4. **Small Dataset:** 30 items and 7 queries limit statistical significance. Real-world marketplaces have thousands or millions of items.
+
+5. **No Baseline Comparison:** No controlled comparison with TF-IDF or other baselines was conducted. We cannot claim that SBERT is more accurate than alternatives.
+
+6. **No Statistical Significance:** Small sample sizes prevent meaningful statistical tests or confidence intervals.
+
+7. **Fixed Weights:** Recommendation weights (1.0, 0.5, 0.3) and threshold (0.2) were set based on design considerations, not empirical optimization.
+
+8. **NDCG Measures Ranking, Not Accuracy:** NDCG@5 of 0.9079 indicates good ranking quality, but does not measure user satisfaction or recommendation accuracy in a real-world context.
+
+### Reproducibility
+
+The evaluation is reproducible:
+- **Fixed random seed:** 42 is set before each evaluation run
+- **Deterministic behavior:** Repeated runs with identical inputs produce identical outputs
+- **No random sampling:** All catalog items are evaluated for each query
+
+To reproduce the evaluation:
+```bash
+cd ai_recommendation
+python evaluation.py
+```
+
+To run the metric tests:
+```bash
+cd ai_recommendation
+python test_evaluation_metrics.py
+```
 
 ## Limitations and Future Improvements
 
