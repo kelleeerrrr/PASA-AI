@@ -231,7 +231,7 @@ def test_preferred_listing_type():
 
 
 def test_zero_similarity_fallback():
-    """Test fallback behavior when no text matches."""
+    """Test general recommendation behavior when no text matches."""
     print("\n" + "=" * 80)
     print("TEST: Zero Similarity Fallback")
     print("=" * 80)
@@ -253,12 +253,112 @@ def test_zero_similarity_fallback():
     data = response.json()
     print(f"Number of recommendations: {len(data)}")
     
-    # All recommendations should have 0.0 similarity and be marked as fallback
-    for rec in data:
-        assert rec["similarity_score"] == 0.0
-        assert rec["recommendation_type"] == "fallback"
+    # General recommendations should be returned with small scores based on condition/course/year
+    # Scores will be small but non-zero (e.g., 0.01 base + condition boost)
+    assert len(data) > 0, "General recommendations should be returned with no text matches"
     
-    print("All recommendations are fallback with 0.0 similarity: True")
+    for rec in data:
+        # Scores will be small (general recommendations)
+        assert rec["similarity_score"] >= 0.0
+        assert rec["recommendation_type"] in ["text_match", "fallback"]
+    
+    print("General recommendations returned successfully")
+    print("✓ PASSED")
+
+
+def test_similar_items():
+    """Test similar-items endpoint with category filtering."""
+    print("\n" + "=" * 80)
+    print("TEST: Similar Items")
+    print("=" * 80)
+    
+    items = create_sample_marketplace_items()
+    
+    # Use the first item as reference (Engineering drafting set - Drafting tools category)
+    reference_item = items[0]
+    print(f"Reference item: {reference_item.title} (category: {reference_item.category}, id: {reference_item.id})")
+    
+    response = client.post(
+        "/similar-items",
+        json={
+            "reference_item_id": reference_item.id,
+            "top_k": 5,
+            "marketplace_items": [item.model_dump() for item in items]
+        }
+    )
+    
+    print(f"Status Code: {response.status_code}")
+    assert response.status_code == 200
+    
+    data = response.json()
+    print(f"Number of similar items: {len(data)}")
+    
+    # Reference item should not be in results
+    recommended_ids = [rec["item_id"] for rec in data]
+    assert reference_item.id not in recommended_ids, "Reference item should not be in similar items"
+    
+    # All recommendations should be from the same category
+    for rec in data:
+        item = next((item for item in items if item.id == rec["item_id"]), None)
+        if item:
+            assert item.category.strip().lower() == reference_item.category.strip().lower(), \
+                f"Item {item.id} category '{item.category}' does not match reference category '{reference_item.category}'"
+    
+    # All recommendations should have valid structure
+    for rec in data:
+        assert "item_id" in rec
+        assert "rank" in rec
+        assert "similarity_score" in rec
+        assert "recommendation_type" in rec
+        assert rec["similarity_score"] >= 0.0
+    
+    print("Similar items returned successfully")
+    print(f"Similar item IDs: {recommended_ids}")
+    print("✓ PASSED")
+
+
+def test_similar_items_empty_category():
+    """Test similar-items endpoint when no items share the category."""
+    print("\n" + "=" * 80)
+    print("TEST: Similar Items - Empty Category")
+    print("=" * 80)
+    
+    items = create_sample_marketplace_items()
+    
+    # Create a unique category item using MarketplaceItem
+    unique_item = MarketplaceItem(
+        id="unique_001",
+        title="Unique Item",
+        description="This is the only item in this category",
+        category="Unique Category",
+        course="BSCS",
+        year="1st year",
+        condition="New",
+        owner_name="Test User",
+        owner_id="u4",
+        type=ListingTypeEnum.SELL,
+        status=ItemStatusEnum.ACTIVE
+    )
+    
+    response = client.post(
+        "/similar-items",
+        json={
+            "reference_item_id": unique_item.id,
+            "top_k": 5,
+            "marketplace_items": [unique_item.model_dump()] + [item.model_dump() for item in items]
+        }
+    )
+    
+    print(f"Status Code: {response.status_code}")
+    assert response.status_code == 200
+    
+    data = response.json()
+    print(f"Number of similar items: {len(data)}")
+    
+    # Should return empty list since no other items share the category
+    assert len(data) == 0, "Should return empty list when no items share the category"
+    
+    print("Empty category handled correctly")
     print("✓ PASSED")
 
 
@@ -350,6 +450,8 @@ def run_all_api_tests():
         test_own_item_exclusion,
         test_preferred_listing_type,
         test_zero_similarity_fallback,
+        test_similar_items,
+        test_similar_items_empty_category,
         test_invalid_request_data,
         test_health_check,
         test_root_endpoint,

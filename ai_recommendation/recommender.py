@@ -100,6 +100,8 @@ class ItemRecommender:
     def recommend(
         self,
         user_interest: str,
+        search_history: Optional[str] = None,
+        viewed_items: Optional[str] = None,
         user_course: Optional[str] = None,
         user_year: Optional[str] = None,
         user_id: Optional[str] = None,
@@ -110,10 +112,12 @@ class ItemRecommender:
         exclude_item_ids: Optional[List[str]] = None
     ) -> Tuple[List[Recommendation], float]:
         """
-        Generate recommendations based on user interest and profile.
+        Generate recommendations based on user interest and profile with explicit history weighting.
         
         Args:
-            user_interest: Text describing what the user is looking for
+            user_interest: Text describing what the user is currently looking for
+            search_history: Recent search queries (space-separated)
+            viewed_items: Recently viewed item details (title, description, category)
             user_course: User's course (e.g., "BSCS", "BSIT")
             user_year: User's year level (e.g., "1st year")
             user_id: User's ID to exclude their own items
@@ -134,18 +138,43 @@ class ItemRecommender:
         if exclude_item_ids is None:
             exclude_item_ids = []
 
-        # Preprocess user interest
-        user_text = self._preprocess_text(user_interest)
-        
-        # Transform user interest to TF-IDF vector
-        user_vector = self.vectorizer.transform([user_text])
-        
-        # Compute cosine similarity with all items
-        similarities = cosine_similarity(user_vector, self.item_vectors).flatten()
-        
-        # Create list of (item, similarity_score)
+        # Weights for different interest components
+        CURRENT_SEARCH_WEIGHT = 1.0
+        SEARCH_HISTORY_WEIGHT = 0.5
+        VIEWED_ITEMS_WEIGHT = 0.3
+
+        # Calculate similarity for current search
+        current_search_similarities = None
+        current_search_text = ""
+        if user_interest and user_interest.strip():
+            current_search_text = self._preprocess_text(user_interest)
+            current_search_vector = self.vectorizer.transform([current_search_text])
+            current_search_similarities = cosine_similarity(current_search_vector, self.item_vectors).flatten()
+        else:
+            # Empty current search: zero contribution
+            current_search_similarities = np.zeros(len(self._active_items))
+
+        # Calculate similarity for search history
+        search_history_similarities = None
+        if search_history and search_history.strip():
+            search_history_text = self._preprocess_text(search_history)
+            search_history_vector = self.vectorizer.transform([search_history_text])
+            search_history_similarities = cosine_similarity(search_history_vector, self.item_vectors).flatten()
+        else:
+            search_history_similarities = np.zeros(len(self._active_items))
+
+        # Calculate similarity for viewed items
+        viewed_items_similarities = None
+        if viewed_items and viewed_items.strip():
+            viewed_items_text = self._preprocess_text(viewed_items)
+            viewed_items_vector = self.vectorizer.transform([viewed_items_text])
+            viewed_items_similarities = cosine_similarity(viewed_items_vector, self.item_vectors).flatten()
+        else:
+            viewed_items_similarities = np.zeros(len(self._active_items))
+
+        # Create list of (item, combined_score)
         candidates = []
-        for idx, similarity in enumerate(similarities):
+        for idx, current_search_sim in enumerate(current_search_similarities):
             item = self._active_items[idx]
             
             # Exclude user's own items
@@ -160,37 +189,42 @@ class ItemRecommender:
             if preferred_type and item.type != preferred_type:
                 continue
             
+            # Combine similarity scores with explicit weights
+            combined_score = current_search_sim * CURRENT_SEARCH_WEIGHT
+            combined_score += search_history_similarities[idx] * SEARCH_HISTORY_WEIGHT
+            combined_score += viewed_items_similarities[idx] * VIEWED_ITEMS_WEIGHT
+            
             # Apply categorical boosts
             # Use small additive boosts to avoid overwhelming textual similarity
-            boosted_score = similarity
-            
             if category_boost:
-                # Boost if category matches keywords in user interest
-                if item.category.lower() in user_text:
-                    boosted_score += 0.01  # Small boost for category match
+                # Boost if category matches keywords in any interest component
+                all_interest_text = f"{current_search_text} {search_history or ''} {viewed_items or ''}"
+                if item.category.lower() in all_interest_text.lower():
+                    combined_score += 0.01  # Small boost for category match
             
             if course_boost and user_course:
                 # Boost if course matches
                 if item.course.lower() == user_course.lower() or item.course == "All courses":
-                    boosted_score += 0.005  # Small boost for course match
+                    combined_score += 0.005  # Small boost for course match
             
             if course_boost and user_year:
                 # Boost if year matches
                 if item.year == user_year:
-                    boosted_score += 0.002  # Small boost for year match
+                    combined_score += 0.002  # Small boost for year match
             
-            candidates.append((item, boosted_score))
+            candidates.append((item, combined_score))
         
-        # Sort by similarity score (descending)
+        # Sort by combined similarity score (descending)
         candidates.sort(key=lambda x: x[1], reverse=True)
         
-        # Filter out items with zero or negative similarity
-        candidates = [(item, score) for item, score in candidates if score > 0]
+        # Keep all candidates with non-negative similarity
+        candidates = [(item, score) for item, score in candidates if score >= 0]
         
-        # Fallback: if no candidates after filtering, return eligible items
-        if not candidates:
-            # Return items that pass filters but have no text match
-            fallback_candidates = []
+        # General recommendation strategy: if no text matches (all scores near zero)
+        # Use course/year matching and item condition as ranking signals
+        if not candidates or all(score < 0.01 for _, score in candidates):
+            # Return items that pass filters with general ranking
+            general_candidates = []
             for item in self._active_items:
                 # Apply same exclusions
                 if user_id and item.owner_id == user_id:
@@ -199,10 +233,30 @@ class ItemRecommender:
                     continue
                 if preferred_type and item.type != preferred_type:
                     continue
-                # Add all eligible items as fallback
-                fallback_candidates.append((item, 0.0))  # Zero similarity indicates fallback
+                
+                # General ranking strategy
+                general_score = 0.01  # Base score
+                
+                # Course/year matching (stronger signal for general recommendations)
+                if course_boost and user_course:
+                    if item.course.lower() == user_course.lower() or item.course == "All courses":
+                        general_score += 0.02
+                if course_boost and user_year:
+                    if item.year == user_year:
+                        general_score += 0.01
+                
+                # Condition-based ranking (favor newer items)
+                if item.condition.lower() == "new":
+                    general_score += 0.005
+                elif item.condition.lower() == "like new":
+                    general_score += 0.003
+                
+                # Small random factor to add variety when scores are tied
+                general_score += np.random.uniform(0, 0.001)
+                
+                general_candidates.append((item, general_score))
             
-            candidates = fallback_candidates
+            candidates = general_candidates
         
         # Create ranked recommendations
         recommendations = []
@@ -220,7 +274,7 @@ class ItemRecommender:
         top_k: int = 10
     ) -> Tuple[List[Recommendation], float]:
         """
-        Find items similar to a specific reference item.
+        Find items similar to a specific reference item within the same category.
         
         Args:
             reference_item_id: ID of the item to find similar items for
@@ -230,6 +284,8 @@ class ItemRecommender:
         Returns:
             Tuple of (list of recommendations, execution time in seconds)
         """
+        start_time = time.time()
+        
         # Find reference item
         reference_item = None
         for item in self._active_items:
@@ -240,14 +296,45 @@ class ItemRecommender:
         if reference_item is None:
             return [], 0.0
 
-        # Use the item's text as the "user interest"
-        # Exclude the reference item itself from recommendations
-        return self.recommend(
+        # Get reference category (normalized for comparison)
+        reference_category = reference_item.category.strip().lower()
+        
+        # Filter items to only include same-category active items
+        # Exclude reference item and user's own items
+        same_category_items = []
+        for item in self._active_items:
+            # Skip reference item
+            if item.id == reference_item_id:
+                continue
+            # Skip user's own items
+            if user_id and item.owner_id == user_id:
+                continue
+            # Only include items from same category (case-insensitive, trimmed)
+            if item.category.strip().lower() == reference_category:
+                same_category_items.append(item)
+        
+        # If no same-category items exist, return empty list
+        if not same_category_items:
+            return [], 0.0
+        
+        # Create a temporary recommender with only same-category items
+        # This ensures we only rank within the category and don't use general fallback
+        temp_recommender = ItemRecommender(same_category_items)
+        
+        # Get recommendations using the reference item's text
+        # Since we're using a filtered recommender, no general fallback will apply
+        recommendations, _ = temp_recommender.recommend(
             user_interest=reference_item.get_combined_text(),
-            user_id=user_id,
+            user_id=None,  # Already filtered user's items above
             top_k=top_k,
-            exclude_item_ids=[reference_item_id]
+            exclude_item_ids=[],  # Already excluded reference item above
+            category_boost=False,  # No category boost needed since all are same category
+            course_boost=True
         )
+        
+        execution_time = time.time() - start_time
+        
+        return recommendations, execution_time
 
     def get_statistics(self) -> dict:
         """

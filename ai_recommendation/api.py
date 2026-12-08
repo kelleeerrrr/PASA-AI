@@ -67,11 +67,21 @@ class MarketplaceItem(BaseModel):
 class RecommendationRequest(BaseModel):
     """Request model for recommendation endpoint."""
     user_id: Optional[str] = None
-    user_interest: str = Field(..., min_length=1, description="User's search interest")
+    user_interest: str = Field(default="", description="User's search interest (can be empty if history is provided)")
+    search_history: Optional[str] = Field(None, description="User's recent search history")
+    viewed_items: Optional[str] = Field(None, description="User's recently viewed item details")
     user_course: Optional[str] = None
     user_year: Optional[str] = None
     preferred_type: Optional[str] = Field(None, pattern="^(sell|swap|free)$", description="Preferred listing type: sell, swap, or free")
     top_k: int = Field(default=10, ge=1, le=50, description="Number of recommendations to return")
+    marketplace_items: List[MarketplaceItem] = Field(..., min_length=1, description="Current marketplace listings")
+
+
+class SimilarItemsRequest(BaseModel):
+    """Request model for similar-items endpoint."""
+    reference_item_id: str = Field(..., description="ID of the item to find similar items for")
+    user_id: Optional[str] = Field(None, description="User's ID to exclude their own items")
+    top_k: int = Field(default=5, ge=1, le=20, description="Number of similar items to return")
     marketplace_items: List[MarketplaceItem] = Field(..., min_length=1, description="Current marketplace listings")
 
 
@@ -127,9 +137,11 @@ def recommend(request: RecommendationRequest):
         if request.preferred_type:
             preferred_type = ListingType(request.preferred_type)
         
-        # Get recommendations
+        # Get recommendations with explicit history weighting
         recommendations, _ = recommender.recommend(
             user_interest=request.user_interest,
+            search_history=request.search_history,
+            viewed_items=request.viewed_items,
             user_course=request.user_course,
             user_year=request.user_year,
             user_id=request.user_id,
@@ -155,6 +167,47 @@ def recommend(request: RecommendationRequest):
         raise HTTPException(status_code=500, detail=f"Recommendation error: {str(e)}")
 
 
+@app.post("/similar-items", response_model=List[RecommendationResponse])
+def similar_items(request: SimilarItemsRequest):
+    """
+    Find items similar to a specific reference item.
+    
+    Args:
+        request: SimilarItemsRequest containing reference item ID and marketplace items
+    
+    Returns:
+        List of similar items with item_id, rank, similarity_score, and recommendation_type
+    """
+    try:
+        # Convert marketplace items to internal Item model
+        items = [convert_to_item(item) for item in request.marketplace_items]
+        
+        # Create recommender with current marketplace items
+        recommender = ItemRecommender(items)
+        
+        # Get similar items using the existing function
+        recommendations, _ = recommender.recommend_similar_to_item(
+            reference_item_id=request.reference_item_id,
+            user_id=request.user_id,
+            top_k=request.top_k
+        )
+        
+        # Convert to response format
+        response = []
+        for rec in recommendations:
+            response.append(RecommendationResponse(
+                item_id=rec.item.id,
+                rank=rec.rank,
+                similarity_score=rec.similarity_score,
+                recommendation_type="text_match" if rec.similarity_score > 0 else "fallback"
+            ))
+        
+        return response
+        
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Similar items error: {str(e)}")
+
+
 @app.get("/health")
 def health_check():
     """Health check endpoint."""
@@ -169,7 +222,8 @@ def root():
         "version": "1.0.0",
         "description": "AI-based item recommendations using TF-IDF and cosine similarity",
         "endpoints": {
-            "POST /recommend": "Generate item recommendations",
+            "POST /recommend": "Generate item recommendations based on user interest",
+            "POST /similar-items": "Find items similar to a specific reference item",
             "GET /health": "Health check"
         }
     }

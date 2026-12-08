@@ -43,6 +43,8 @@ class RecommendationService {
   /// Returns a list of [Recommendation] objects, or an empty list on error.
   Future<List<Recommendation>> getRecommendations({
     required String userInterest,
+    String? searchHistory,
+    String? viewedItems,
     String? userId,
     String? userCourse,
     String? userYear,
@@ -62,6 +64,8 @@ class RecommendationService {
       // Build request body
       final requestBody = {
         'user_interest': userInterest,
+        if (searchHistory != null && searchHistory.isNotEmpty) 'search_history': searchHistory,
+        if (viewedItems != null && viewedItems.isNotEmpty) 'viewed_items': viewedItems,
         if (userId != null && userId.isNotEmpty) 'user_id': userId,
         if (userCourse != null && userCourse.isNotEmpty) 'user_course': userCourse,
         if (userYear != null && userYear.isNotEmpty) 'user_year': userYear,
@@ -96,6 +100,62 @@ class RecommendationService {
       return [];
     } catch (e) {
       debugPrint('Recommendation API unexpected error: $e');
+      return [];
+    }
+  }
+
+  /// Get items similar to a specific reference item.
+  /// 
+  /// Returns a list of [Recommendation] objects, or an empty list on error.
+  Future<List<Recommendation>> getSimilarItems({
+    required String referenceItemId,
+    String? userId,
+    int topK = 5,
+    required List<Item> marketplaceItems,
+  }) async {
+    debugPrint('RecommendationService.getSimilarItems: referenceItemId=$referenceItemId, marketplaceItems.length=${marketplaceItems.length}');
+    try {
+      // Convert Flutter Item objects to API marketplace item format
+      final marketplaceItemsJson = marketplaceItems
+          .map((item) => _itemToApiFormat(item))
+          .toList();
+
+      debugPrint('RecommendationService.getSimilarItems: marketplaceItemsJson.length=${marketplaceItemsJson.length}');
+
+      // Build request body
+      final requestBody = {
+        'reference_item_id': referenceItemId,
+        if (userId != null && userId.isNotEmpty) 'user_id': userId,
+        'top_k': topK,
+        'marketplace_items': marketplaceItemsJson,
+      };
+
+      debugPrint('RecommendationService.getSimilarItems: sending request to $baseUrl/similar-items');
+
+      // Send POST request
+      final response = await http
+          .post(
+            Uri.parse('$baseUrl/similar-items'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode(requestBody),
+          )
+          .timeout(timeout);
+
+      if (response.statusCode == 200) {
+        final List<dynamic> responseData = jsonDecode(response.body);
+        return _parseRecommendations(responseData, marketplaceItems);
+      } else {
+        debugPrint('Similar items API error: ${response.statusCode} - ${response.body}');
+        return [];
+      }
+    } on TimeoutException {
+      debugPrint('Similar items API request timed out');
+      return [];
+    } on http.ClientException catch (e) {
+      debugPrint('Similar items API network error: $e');
+      return [];
+    } catch (e) {
+      debugPrint('Similar items API unexpected error: $e');
       return [];
     }
   }

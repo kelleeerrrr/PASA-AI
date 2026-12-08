@@ -12,6 +12,7 @@ import '../../shared/widgets/page_header.dart';
 import '../../services/auth_service.dart';
 import '../../services/items_service.dart';
 import '../../services/recommendation_service.dart';
+import '../../services/user_history_service.dart';
 import '../listings/item_details_screen.dart';
 
 class HomeTab extends StatefulWidget {
@@ -32,9 +33,6 @@ class _HomeTabState extends State<HomeTab> {
   bool _recommendationsLoading = false;
   String? _recommendationsError;
   Timer? _debounceTimer;
-  String? _lastQueryForRecommendations;
-  String? _lastCourseForRecommendations;
-  String? _lastYearForRecommendations;
 
   static const _typeFilters = <ListingType?>[null, ListingType.free, ListingType.swap, ListingType.sell];
   static const _chipPadding = EdgeInsets.symmetric(horizontal: 16);
@@ -65,14 +63,29 @@ class _HomeTabState extends State<HomeTab> {
   @override
   void initState() {
     super.initState();
-    // Load recommendations when items are available
-    if (itemsService.state == LoadState.ready) {
-      _loadRecommendations();
-    }
     // Listen for item service changes to reload recommendations
     itemsService.addListener(_onItemsChanged);
     // Listen for auth service changes to reload recommendations when profile loads
     authService.addListener(_onAuthChanged);
+    // Listen for user history changes to reload recommendations
+    userHistoryService.addListener(_onHistoryChanged);
+    // Initialize user history service and load recommendations after
+    _initializeAndLoad();
+  }
+
+  Future<void> _initializeAndLoad() async {
+    // Initialize user history service first
+    await _initializeUserHistory();
+    // Load recommendations when items are available
+    if (itemsService.state == LoadState.ready) {
+      _loadRecommendations();
+    }
+  }
+
+  Future<void> _initializeUserHistory() async {
+    if (authService.loggedIn && authService.profile?.id != null) {
+      await userHistoryService.initialize(authService.profile!.id);
+    }
   }
 
   @override
@@ -80,6 +93,7 @@ class _HomeTabState extends State<HomeTab> {
     _debounceTimer?.cancel();
     itemsService.removeListener(_onItemsChanged);
     authService.removeListener(_onAuthChanged);
+    userHistoryService.removeListener(_onHistoryChanged);
     super.dispose();
   }
 
@@ -94,12 +108,25 @@ class _HomeTabState extends State<HomeTab> {
 
   void _onAuthChanged() {
     debugPrint('_onAuthChanged: state=${itemsService.state}, itemsCount=${itemsService.items.length}, mounted=$mounted');
+    // Initialize or clear user history based on auth state
+    if (authService.loggedIn && authService.profile?.id != null) {
+      userHistoryService.initialize(authService.profile!.id);
+    } else {
+      userHistoryService.clear();
+    }
     // Reload recommendations when profile data becomes available
     // Only load if items are ready to avoid sending empty marketplace_items
     if (mounted && itemsService.state == LoadState.ready) {
       _loadRecommendations();
     } else {
       debugPrint('_onAuthChanged: skipping (not mounted or state not ready)');
+    }
+  }
+
+  void _onHistoryChanged() {
+    debugPrint('_onHistoryChanged: reloading recommendations due to history change');
+    if (mounted && itemsService.state == LoadState.ready) {
+      _loadRecommendations();
     }
   }
 
@@ -122,28 +149,19 @@ class _HomeTabState extends State<HomeTab> {
     final currentCourse = authService.course;
     final currentYear = authService.year;
 
-    // Skip if inputs haven't changed
-    if (currentQuery == _lastQueryForRecommendations &&
-        currentCourse == _lastCourseForRecommendations &&
-        currentYear == _lastYearForRecommendations) {
-      debugPrint('_loadRecommendations: skipping (inputs unchanged)');
-      return;
-    }
+    // Build combined interest profile from history and current search
+    final userInterest = userHistoryService.buildInterestProfile(currentSearch: currentQuery);
+    final searchHistory = userHistoryService.getSearchHistoryString();
+    final viewedItems = userHistoryService.getViewedItemsString();
+    
+    debugPrint('_loadRecommendations: currentSearch="$currentQuery"');
+    debugPrint('_loadRecommendations: searchHistory="${userHistoryService.searchHistory.map((s) => s.query).toList()}"');
+    debugPrint('_loadRecommendations: viewHistory="${userHistoryService.viewHistory.map((v) => v.title).toList()}"');
+    debugPrint('_loadRecommendations: userInterest="$userInterest"');
+    debugPrint('_loadRecommendations: searchHistoryString="$searchHistory"');
+    debugPrint('_loadRecommendations: viewedItemsString="$viewedItems"');
 
-    _lastQueryForRecommendations = currentQuery;
-    _lastCourseForRecommendations = currentCourse;
-    _lastYearForRecommendations = currentYear;
-
-    // Use a default interest if query is empty
-    final userInterest = currentQuery.isNotEmpty
-        ? currentQuery
-        : '$currentCourse $currentYear'.trim();
-
-    if (userInterest.isEmpty) {
-      debugPrint('_loadRecommendations: skipping (userInterest empty)');
-      return;
-    }
-
+    // Always load recommendations - even with no history, show general recommendations
     setState(() {
       _recommendationsLoading = true;
       _recommendationsError = null;
@@ -153,6 +171,8 @@ class _HomeTabState extends State<HomeTab> {
       debugPrint('_loadRecommendations: calling RecommendationService with ${itemsService.items.length} items');
       final recommendations = await recommendationService.getRecommendations(
         userInterest: userInterest,
+        searchHistory: searchHistory.isNotEmpty ? searchHistory : null,
+        viewedItems: viewedItems.isNotEmpty ? viewedItems : null,
         userId: authService.profile?.id,
         userCourse: currentCourse.isNotEmpty ? currentCourse : null,
         userYear: currentYear.isNotEmpty ? currentYear : null,
@@ -179,11 +199,22 @@ class _HomeTabState extends State<HomeTab> {
 
   void _onQueryChanged(String value) {
     setState(() => _query = value);
-    // Debounce recommendation requests
+    // Debounce recommendation requests for live filtering
     _debounceTimer?.cancel();
     _debounceTimer = Timer(const Duration(milliseconds: 500), () {
       if (mounted) _loadRecommendations();
     });
+  }
+
+  void _onSearchSubmitted(String value) {
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) return;
+    
+    // Record the search in history
+    userHistoryService.recordSearch(trimmed);
+    
+    // Refresh recommendations with updated history
+    _loadRecommendations();
   }
 
   @override
@@ -214,6 +245,7 @@ class _HomeTabState extends State<HomeTab> {
                     child: TextField(
                       textInputAction: TextInputAction.search,
                       onChanged: _onQueryChanged,
+                      onSubmitted: _onSearchSubmitted,
                       decoration: const InputDecoration(
                         labelText: 'Search items',
                         hintText: 'Textbooks, uniforms, calculators',

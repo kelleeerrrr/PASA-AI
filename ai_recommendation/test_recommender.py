@@ -53,7 +53,7 @@ def test_zero_similarity_filtering():
     items = load_sample_data()
     recommender = ItemRecommender(items)
     
-    # Query with terms that don't match any items - should trigger fallback
+    # Query with terms that don't match any items - should trigger general recommendations
     recommendations, _ = recommender.recommend(
         user_interest="quantum physics nuclear fusion",
         top_k=10
@@ -66,12 +66,14 @@ def test_zero_similarity_filtering():
         scores = [rec.similarity_score for rec in recommendations]
         print(f"Scores: {[f'{s:.4f}' for s in scores]}")
         
-        # Fallback items should have exactly 0.0 similarity
-        all_zero = all(s == 0.0 for s in scores)
-        print(f"All scores == 0.0 (fallback): {all_zero}")
-        assert all_zero, "Fallback recommendations should have 0.0 similarity"
+        # General recommendations should be returned with scores based on condition/course/year
+        # Scores will be small but non-zero (e.g., 0.01 base + condition boost)
+        has_recommendations = len(recommendations) > 0
+        print(f"General recommendations returned: {has_recommendations}")
+        assert has_recommendations, "General recommendations should be returned with no text matches"
     else:
         print("No recommendations returned")
+        assert False, "General recommendations should be returned"
     
     # Test with a query that should have positive similarity
     positive_recs, _ = recommender.recommend(
@@ -86,10 +88,10 @@ def test_zero_similarity_filtering():
         positive_scores = [rec.similarity_score for rec in positive_recs]
         print(f"Scores: {[f'{s:.4f}' for s in positive_scores]}")
         
-        # Positive-similarity recommendations should have scores > 0
-        all_positive = all(s > 0 for s in positive_scores)
-        print(f"All scores > 0: {all_positive}")
-        assert all_positive, "Text-matching recommendations should have positive similarity"
+        # At least the top item should have positive similarity when there's a text match
+        top_score = positive_scores[0] if positive_scores else 0
+        print(f"Top score: {top_score:.4f}")
+        assert top_score > 0, "Top recommendation should have positive similarity for text match"
     
     print("✓ PASSED")
 
@@ -405,6 +407,91 @@ def test_reference_item_exclusion():
     print("✓ PASSED")
 
 
+def test_similar_items_category_filtering():
+    """Test that similar items are filtered by category."""
+    print("\n" + "=" * 80)
+    print("TEST: Similar Items Category Filtering")
+    print("=" * 80)
+    
+    items = load_sample_data()
+    recommender = ItemRecommender(items)
+    
+    # Use item_004 (Calculus textbook - Textbooks category)
+    reference_item_id = "item_004"
+    reference_item = next((item for item in items if item.id == reference_item_id), None)
+    
+    print(f"\nReference item: {reference_item.title} (category: {reference_item.category})")
+    
+    recommendations, _ = recommender.recommend_similar_to_item(
+        reference_item_id=reference_item_id,
+        top_k=10
+    )
+    
+    print(f"Number of recommendations: {len(recommendations)}")
+    
+    # All recommendations should be from the same category
+    for rec in recommendations:
+        assert rec.item.category.strip().lower() == reference_item.category.strip().lower(), \
+            f"Item {rec.item.id} category '{rec.item.category}' does not match reference category '{reference_item.category}'"
+        print(f"  - {rec.item.title} (category: {rec.item.category}, score: {rec.similarity_score:.4f})")
+    
+    print("✓ PASSED")
+
+
+def test_similar_items_empty_category():
+    """Test that similar items returns empty when no items share the category."""
+    print("\n" + "=" * 80)
+    print("TEST: Similar Items Empty Category")
+    print("=" * 80)
+    
+    # Create a test dataset with a unique category item
+    from ai_recommendation.data_loader import Item, ListingType, ItemStatus
+    
+    test_items = [
+        Item(
+            id="unique_001",
+            title="Unique Item",
+            description="This is the only item in this category",
+            category="Unique Category",
+            course="BSCS",
+            year="1st year",
+            condition="New",
+            owner_name="Test User",
+            owner_id="u1",
+            type=ListingType.SELL,
+            status=ItemStatus.ACTIVE,
+        ),
+        Item(
+            id="textbook_001",
+            title="Textbook",
+            description="A textbook",
+            category="Textbooks",
+            course="BSCS",
+            year="1st year",
+            condition="Good",
+            owner_name="Test User",
+            owner_id="u2",
+            type=ListingType.SELL,
+            status=ItemStatus.ACTIVE,
+        ),
+    ]
+    
+    recommender = ItemRecommender(test_items)
+    
+    recommendations, _ = recommender.recommend_similar_to_item(
+        reference_item_id="unique_001",
+        top_k=5
+    )
+    
+    print(f"\nReference item: Unique Item (category: Unique Category)")
+    print(f"Number of recommendations: {len(recommendations)}")
+    
+    # Should return empty list since no other items share the category
+    assert len(recommendations) == 0, "Should return empty list when no items share the category"
+    
+    print("✓ PASSED")
+
+
 def test_empty_query():
     """Test behavior with empty query."""
     print("\n" + "=" * 80)
@@ -463,6 +550,8 @@ def run_all_tests():
         test_inactive_item_exclusion,
         test_type_filtering,
         test_reference_item_exclusion,
+        test_similar_items_category_filtering,
+        test_similar_items_empty_category,
         test_empty_query,
         test_no_matching_terms,
     ]
