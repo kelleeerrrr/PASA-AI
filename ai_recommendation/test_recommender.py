@@ -3,7 +3,8 @@ Comprehensive tests for the PASA AI Recommendation System.
 Tests similarity ranking, zero-similarity handling, boosts, and filtering.
 """
 
-from ai_recommendation import ItemRecommender, load_sample_data, Item, ListingType, ItemStatus
+from recommender import ItemRecommender
+from data_loader import load_sample_data, Item, ListingType, ItemStatus
 
 
 def test_similarity_ranking():
@@ -104,7 +105,7 @@ def test_course_boost():
     
     # Create controlled test dataset with similar text but different courses
     # Add varied descriptions to prevent TF-IDF from pruning all terms
-    from ai_recommendation.data_loader import Item, ListingType, ItemStatus
+    from data_loader import Item, ListingType, ItemStatus
     
     test_items = [
         Item(
@@ -445,7 +446,7 @@ def test_similar_items_empty_category():
     print("=" * 80)
     
     # Create a test dataset with a unique category item
-    from ai_recommendation.data_loader import Item, ListingType, ItemStatus
+    from data_loader import Item, ListingType, ItemStatus
     
     test_items = [
         Item(

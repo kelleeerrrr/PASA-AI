@@ -4,8 +4,12 @@ Tests the /recommend endpoint with various scenarios.
 """
 
 from fastapi.testclient import TestClient
-from ai_recommendation.api import app, MarketplaceItem, ListingTypeEnum, ItemStatusEnum
-from ai_recommendation.data_loader import Item, ListingType, ItemStatus
+try:
+    from ai_recommendation.api import app, MarketplaceItem, ListingTypeEnum, ItemStatusEnum
+    from ai_recommendation.data_loader import Item, ListingType, ItemStatus
+except ImportError:
+    from api import app, MarketplaceItem, ListingTypeEnum, ItemStatusEnum
+    from data_loader import Item, ListingType, ItemStatus
 
 
 client = TestClient(app)

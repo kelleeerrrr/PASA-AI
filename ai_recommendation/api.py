@@ -3,20 +3,38 @@ FastAPI backend for PASA AI Recommendation System.
 Provides REST API endpoints for item recommendations.
 """
 
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import List, Optional
 from enum import Enum
 
-from .recommender import ItemRecommender
-from .data_loader import Item, ListingType, ItemStatus
+try:
+    from .recommender import ItemRecommender, get_sbert_model
+    from .data_loader import Item, ListingType, ItemStatus
+except ImportError:
+    from recommender import ItemRecommender, get_sbert_model
+    from data_loader import Item, ListingType, ItemStatus
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """
+    Lifespan context manager to pre-load the SBERT model on startup.
+    This ensures the first API request is fast.
+    """
+    # Load SBERT model on startup
+    get_sbert_model()
+    yield
+    # Cleanup (if needed) goes here
 
 
 app = FastAPI(
     title="PASA Recommendation API",
-    description="AI-based item recommendations using TF-IDF and cosine similarity",
-    version="1.0.0"
+    description="AI-based item recommendations using Sentence-BERT (SBERT) and cosine similarity",
+    version="1.0.0",
+    lifespan=lifespan
 )
 
 # Add CORS middleware for local development
@@ -220,7 +238,7 @@ def root():
     return {
         "name": "PASA Recommendation API",
         "version": "1.0.0",
-        "description": "AI-based item recommendations using TF-IDF and cosine similarity",
+        "description": "AI-based item recommendations using Sentence-BERT (SBERT) and cosine similarity",
         "endpoints": {
             "POST /recommend": "Generate item recommendations based on user interest",
             "POST /similar-items": "Find items similar to a specific reference item",

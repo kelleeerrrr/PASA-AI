@@ -1,18 +1,35 @@
 """
 Content-Based Item Recommender for PASA.
-Uses TF-IDF vectorization and cosine similarity to recommend items based on text content.
+Uses Sentence-BERT (SBERT) embeddings and cosine similarity to recommend items based on text content.
 """
 
-import re
 import time
 from typing import List, Optional, Tuple
 from dataclasses import dataclass
 
 import numpy as np
-from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
+from sentence_transformers import SentenceTransformer
 
-from ai_recommendation.data_loader import Item, ListingType, ItemStatus
+try:
+    from ai_recommendation.data_loader import Item, ListingType, ItemStatus
+except ImportError:
+    from data_loader import Item, ListingType, ItemStatus
+
+
+# Module-level SBERT model singleton (lazy loaded)
+_sbert_model: Optional[SentenceTransformer] = None
+
+
+def get_sbert_model() -> SentenceTransformer:
+    """
+    Get or create the SBERT model singleton.
+    Loads the model only once to avoid repeated loading overhead.
+    """
+    global _sbert_model
+    if _sbert_model is None:
+        _sbert_model = SentenceTransformer('all-MiniLM-L6-v2')
+    return _sbert_model
 
 
 @dataclass
@@ -25,13 +42,12 @@ class Recommendation:
 
 class ItemRecommender:
     """
-    Content-based item recommender using TF-IDF and cosine similarity.
+    Content-based item recommender using Sentence-BERT embeddings and cosine similarity.
     
     Algorithm:
-    1. Preprocess text (cleaning, normalization)
-    2. Create TF-IDF vectors from item titles and descriptions
-    3. Compute cosine similarity between user preferences and items
-    4. Rank and return recommendations
+    1. Generate SBERT embeddings from item titles and descriptions
+    2. Compute cosine similarity between user preferences and items
+    3. Rank and return recommendations
     """
 
     def __init__(self, items: List[Item]):
@@ -42,31 +58,13 @@ class ItemRecommender:
             items: List of available marketplace items
         """
         self.items = items
-        self.vectorizer: Optional[TfidfVectorizer] = None
-        self.item_vectors: Optional[np.ndarray] = None
+        self.model = get_sbert_model()
+        self.item_embeddings: Optional[np.ndarray] = None
         self._build_index()
-
-    def _preprocess_text(self, text: str) -> str:
-        """
-        Clean and normalize text for TF-IDF processing.
-        
-        Args:
-            text: Raw text string
-            
-        Returns:
-            Cleaned, normalized text
-        """
-        # Convert to lowercase
-        text = text.lower()
-        # Remove special characters but keep alphanumeric and spaces
-        text = re.sub(r'[^a-z0-9\s]', ' ', text)
-        # Remove extra whitespace
-        text = re.sub(r'\s+', ' ', text).strip()
-        return text
 
     def _build_index(self) -> None:
         """
-        Build TF-IDF index from all active items.
+        Build SBERT embedding index from all active items.
         Only processes items with active status and non-empty descriptions.
         """
         # Filter active items with content
@@ -76,25 +74,14 @@ class ItemRecommender:
         ]
         
         if not active_items:
-            self.vectorizer = None
-            self.item_vectors = None
+            self.item_embeddings = None
             return
 
-        # Preprocess and combine text
-        texts = [self._preprocess_text(item.get_combined_text()) for item in active_items]
+        # Generate SBERT embeddings for all items
+        texts = [item.get_combined_text() for item in active_items]
+        self.item_embeddings = self.model.encode(texts, convert_to_numpy=True)
         
-        # Create TF-IDF vectors
-        # Use n-grams (1-2) to capture both single words and phrases
-        self.vectorizer = TfidfVectorizer(
-            ngram_range=(1, 2),
-            min_df=1,  # Include terms that appear in at least 1 document
-            max_df=0.95,  # Exclude terms that appear in more than 95% of documents
-            stop_words='english'  # Remove common English stop words
-        )
-        
-        self.item_vectors = self.vectorizer.fit_transform(texts)
-        
-        # Store mapping from vector index to item
+        # Store mapping from embedding index to item
         self._active_items = active_items
 
     def recommend(
@@ -132,7 +119,7 @@ class ItemRecommender:
         """
         start_time = time.time()
         
-        if self.vectorizer is None or self.item_vectors is None:
+        if self.item_embeddings is None:
             return [], time.time() - start_time
 
         if exclude_item_ids is None:
@@ -147,9 +134,9 @@ class ItemRecommender:
         current_search_similarities = None
         current_search_text = ""
         if user_interest and user_interest.strip():
-            current_search_text = self._preprocess_text(user_interest)
-            current_search_vector = self.vectorizer.transform([current_search_text])
-            current_search_similarities = cosine_similarity(current_search_vector, self.item_vectors).flatten()
+            current_search_text = user_interest
+            current_search_embedding = self.model.encode([current_search_text], convert_to_numpy=True)
+            current_search_similarities = cosine_similarity(current_search_embedding, self.item_embeddings).flatten()
         else:
             # Empty current search: zero contribution
             current_search_similarities = np.zeros(len(self._active_items))
@@ -157,18 +144,18 @@ class ItemRecommender:
         # Calculate similarity for search history
         search_history_similarities = None
         if search_history and search_history.strip():
-            search_history_text = self._preprocess_text(search_history)
-            search_history_vector = self.vectorizer.transform([search_history_text])
-            search_history_similarities = cosine_similarity(search_history_vector, self.item_vectors).flatten()
+            search_history_text = search_history
+            search_history_embedding = self.model.encode([search_history_text], convert_to_numpy=True)
+            search_history_similarities = cosine_similarity(search_history_embedding, self.item_embeddings).flatten()
         else:
             search_history_similarities = np.zeros(len(self._active_items))
 
         # Calculate similarity for viewed items
         viewed_items_similarities = None
         if viewed_items and viewed_items.strip():
-            viewed_items_text = self._preprocess_text(viewed_items)
-            viewed_items_vector = self.vectorizer.transform([viewed_items_text])
-            viewed_items_similarities = cosine_similarity(viewed_items_vector, self.item_vectors).flatten()
+            viewed_items_text = viewed_items
+            viewed_items_embedding = self.model.encode([viewed_items_text], convert_to_numpy=True)
+            viewed_items_similarities = cosine_similarity(viewed_items_embedding, self.item_embeddings).flatten()
         else:
             viewed_items_similarities = np.zeros(len(self._active_items))
 
@@ -221,8 +208,10 @@ class ItemRecommender:
         candidates = [(item, score) for item, score in candidates if score >= 0]
         
         # General recommendation strategy: if no text matches (all scores near zero)
-        # Use course/year matching and item condition as ranking signals
-        if not candidates or all(score < 0.01 for _, score in candidates):
+        # SBERT cosine similarity ranges from -1 to 1, with meaningful matches typically > 0.3
+        # Use a lower threshold for fallback to ensure recommendations are still provided
+        FALLBACK_THRESHOLD = 0.2
+        if not candidates or all(score < FALLBACK_THRESHOLD for _, score in candidates):
             # Return items that pass filters with general ranking
             general_candidates = []
             for item in self._active_items:
@@ -343,17 +332,17 @@ class ItemRecommender:
         Returns:
             Dictionary with index statistics
         """
-        if self.vectorizer is None:
+        if self.item_embeddings is None:
             return {
                 'total_items': len(self.items),
                 'indexed_items': 0,
-                'vocabulary_size': 0,
-                'avg_document_length': 0
+                'embedding_dimension': 0,
+                'model_name': 'all-MiniLM-L6-v2'
             }
         
         return {
             'total_items': len(self.items),
             'indexed_items': len(self._active_items),
-            'vocabulary_size': len(self.vectorizer.vocabulary_),
-            'avg_document_length': np.mean([len(text.split()) for text in [self._preprocess_text(item.get_combined_text()) for item in self._active_items]])
+            'embedding_dimension': self.item_embeddings.shape[1],
+            'model_name': 'all-MiniLM-L6-v2'
         }
