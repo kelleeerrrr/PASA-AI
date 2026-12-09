@@ -239,10 +239,10 @@ class HeuristicCalculator:
         viewed_keyword_sets: Optional[List[Set[str]]] = None
     ) -> float:
         """
-        Calculate weighted keyword score with improved normalization to avoid dilution.
+        Calculate weighted keyword score with recency-weighted viewed item aggregation.
 
         When viewed_keyword_sets is provided (structured records), calculates score per viewed item
-        and uses the maximum to avoid dilution from diverse interests.
+        and uses recency-weighted sum to allow new views to influence recommendations.
 
         When viewed_keyword_sets is None (legacy), uses union-based normalization.
 
@@ -261,24 +261,38 @@ class HeuristicCalculator:
         saved_overlap = len(saved_keywords & item_keywords)
         search_overlap = len(search_keywords & item_keywords)
         
-        # If structured viewed keyword sets are provided, use max-based scoring
+        # If structured viewed keyword sets are provided, use recency-weighted scoring
         if viewed_keyword_sets:
             # Calculate overlap with each viewed item separately
             viewed_overlaps = [len(viewed_set & item_keywords) for viewed_set in viewed_keyword_sets]
-            max_viewed_overlap = max(viewed_overlaps) if viewed_overlaps else 0
             
-            # Use max of individual set sizes as denominator to avoid dilution
+            # Recency-weighted sum: newer items (lower index) get higher weight
+            # Weight formula: 1.0 / (index + 1) -> first item=1.0, second=0.5, third=0.33...
+            weighted_viewed_overlap = sum(
+                overlap * (1.0 / (i + 1))
+                for i, overlap in enumerate(viewed_overlaps)
+            )
+            
+            # Normalize by sum of weights to avoid unbounded inflation
+            # Sum of weights for n items: 1 + 1/2 + 1/3 + ... + 1/n ≈ ln(n) + 1
+            num_viewed = len(viewed_keyword_sets)
+            weight_sum = sum(1.0 / (i + 1) for i in range(num_viewed))
+            
+            # Normalize weighted overlap by weight sum and max individual set size
             max_viewed_size = max(len(s) for s in viewed_keyword_sets) if viewed_keyword_sets else 1
             saved_size = len(saved_keywords)
             search_size = len(search_keywords)
             
-            # Use the maximum individual set size as normalization factor
+            # Use max individual set size as normalization factor
             total_unique = max(saved_size, max_viewed_size, search_size, 1)
             
-            weighted_overlap = (2.0 * saved_overlap + 1.0 * max_viewed_overlap + 1.0 * search_overlap)
+            # Normalize weighted viewed overlap by weight sum to keep it in [0, max_viewed_size]
+            normalized_viewed_overlap = weighted_viewed_overlap / weight_sum if weight_sum > 0 else 0
+            
+            weighted_overlap = (2.0 * saved_overlap + 1.0 * normalized_viewed_overlap + 1.0 * search_overlap)
             score = min(weighted_overlap / total_unique, 1.0)
             
-            logger.info(f"  weighted_score (structured): saved_overlap={saved_overlap}, max_viewed_overlap={max_viewed_overlap}, search_overlap={search_overlap}, total_unique={total_unique}, score={score:.4f}")
+            logger.info(f"  weighted_score (structured): saved_overlap={saved_overlap}, weighted_viewed_overlap={weighted_viewed_overlap:.4f}, normalized_viewed_overlap={normalized_viewed_overlap:.4f}, search_overlap={search_overlap}, total_unique={total_unique}, score={score:.4f}")
             return score
         else:
             # Legacy union-based normalization
@@ -357,14 +371,7 @@ class HeuristicCalculator:
             year_score = 0.0
         
         # Combine with weights
-        # When target_category is set and matched, boost the score significantly
-        # This ensures category-matched items are prioritized even without keyword overlap
-        if target_category and norm_item_category == target_category:
-            # Category match: give strong preference
-            h = (0.3 * keyword_score) + (0.5 * category_score) + (0.1 * course_score) + (0.1 * year_score)
-        else:
-            # No category match: use standard weights
-            h = (0.6 * keyword_score) + (0.2 * category_score) + (0.1 * course_score) + (0.1 * year_score)
+        h = (0.6 * keyword_score) + (0.2 * category_score) + (0.1 * course_score) + (0.1 * year_score)
         
         logger.debug(f"    calculate_personalized_heuristic: keyword={keyword_score:.4f}, category={category_score:.4f}, course={course_score:.4f}, year={year_score:.4f}, h={h:.4f}")
         
@@ -497,7 +504,10 @@ class SeedSelector:
         max_seeds: int = 3
     ) -> List[Item]:
         """
-        Select seeds for Personalized Recommendations.
+        Select seeds for Personalized Recommendations with multi-interest support.
+        
+        Groups items by category and selects seeds from multiple relevant categories
+        to enable multi-interest personalization.
         
         Args:
             eligible_items: List of eligible items
@@ -525,59 +535,73 @@ class SeedSelector:
             )
             item_scores.append((item, keyword_score))
         
-        # Priority: category match > keyword score > other attributes
+        # Group items by category with their scores for multi-interest selection
+        category_items = {}
+        for item, score in item_scores:
+            norm_cat = AttributeNormalizer.normalize_category(item.category)
+            if norm_cat not in category_items:
+                category_items[norm_cat] = []
+            category_items[norm_cat].append((item, score))
+        
+        # Sort items within each category by score (descending)
+        for cat in category_items:
+            category_items[cat].sort(key=lambda x: (-x[1], x[0].id))
+        
+        # Calculate category relevance based on target_category
+        # Categories matching target_category get highest priority
+        category_priority = {}
+        for cat in category_items:
+            if target_category and cat == target_category:
+                category_priority[cat] = 3  # Highest priority
+            elif target_category and cat in CATEGORY_ALIASES.get(target_category, set()):
+                category_priority[cat] = 3  # Alias match
+            else:
+                category_priority[cat] = 1  # Standard priority
+        
+        # Sort categories by priority and then by best item score
+        sorted_categories = sorted(
+            category_items.keys(),
+            key=lambda c: (-category_priority[c], -category_items[c][0][1] if category_items[c] else 0)
+        )
+        
+        # Select seeds from multiple categories
+        # Limit seeds per category to ensure diversity
         seeds = []
+        seeds_per_category = max(1, max_seeds // 3)  # At least 1, up to max_seeds/3 per category
+        categories_used = 0
         
-        # First, add category matches if target_category is set
-        # Category matches override course filtering - if user viewed uniforms, show uniforms regardless of course
-        if target_category:
-            category_matches = [
-                (item, 0.0) for item in eligible_items
-                if AttributeNormalizer.normalize_category(item.category) == target_category
-            ]
-            category_matches.sort(key=lambda x: x[0].id)
-            seeds.extend(category_matches)
-        
-        # If category matches filled all slots, return
-        if len(seeds) >= max_seeds:
-            selected_items = [s[0] for s in seeds[:max_seeds]]
-            logger.info(f"select_personalized_seeds: target_category={target_category}, target_course={target_course}, target_year={target_year}")
-            logger.info(f"  category_matches filled all seeds: {len(category_matches)}")
-            for i, item in enumerate(selected_items):
-                logger.info(f"  seed[{i}]: id='{item.id}', title='{item.title}', category='{item.category}', course='{item.course}', year='{item.year}'")
-            return selected_items
-        
-        # Remove category-matched items from consideration for keyword scoring
-        category_matched_ids = {item.id for item, score in seeds}
-        remaining_for_keywords = [
-            (item, score) for item, score in item_scores 
-            if item.id not in category_matched_ids
-        ]
-        
-        # Primary seeds: keyword_score >= threshold
-        primary_seeds = [
-            (item, score) for item, score in remaining_for_keywords 
-            if score >= threshold
-        ]
-        primary_seeds.sort(key=lambda x: (-x[1], x[0].id))
-        
-        # Fill remaining slots with positive scores below threshold
-        fill_seeds = [
-            (item, score) for item, score in remaining_for_keywords 
-            if 0 < score < threshold and item not in [s[0] for s in primary_seeds]
-        ]
-        fill_seeds.sort(key=lambda x: (-x[1], x[0].id))
-        
-        # Combine category matches with keyword-based seeds
-        seeds.extend(primary_seeds + fill_seeds)
+        for cat in sorted_categories:
+            if len(seeds) >= max_seeds:
+                break
+            
+            # Take top items from this category
+            cat_items = category_items[cat]
+            cat_seeds_to_take = min(seeds_per_category, max_seeds - len(seeds))
+            
+            for i in range(min(cat_seeds_to_take, len(cat_items))):
+                seeds.append(cat_items[i])
+            
+            categories_used += 1
         
         # If still need more seeds, use attribute matches
-        # Only use course/year matching if we don't have a strong category signal
-        if len(seeds) < max_seeds and not target_category:
+        if len(seeds) < max_seeds:
             remaining_items = [
                 item for item in eligible_items 
                 if item not in [s[0] for s in seeds]
             ]
+            
+            # Category match
+            if target_category and len(seeds) < max_seeds:
+                category_matches = [
+                    (item, 0.0) for item in remaining_items
+                    if AttributeNormalizer.normalize_category(item.category) == target_category
+                ]
+                category_matches.sort(key=lambda x: x[0].id)
+                seeds.extend(category_matches)
+                remaining_items = [
+                    item for item in remaining_items 
+                    if item not in [s[0] for s in category_matches]
+                ]
             
             # Course match
             if target_course and len(seeds) < max_seeds:
@@ -605,7 +629,8 @@ class SeedSelector:
         selected_items = [s[0] for s in seeds[:max_seeds]]
         
         logger.info(f"select_personalized_seeds: target_category={target_category}, target_course={target_course}, target_year={target_year}")
-        logger.info(f"  primary_seeds: {len(primary_seeds)}, fill_seeds: {len(fill_seeds)}, category_matches: {len([s for s in seeds if s[1] == 0.0 and AttributeNormalizer.normalize_category(s[0].category) == target_category]) if target_category else 0}")
+        logger.info(f"  categories_considered: {len(sorted_categories)}, categories_used: {categories_used}")
+        logger.info(f"  seeds_per_category: {seeds_per_category}, total_seeds: {len(selected_items)}")
         for i, item in enumerate(selected_items):
             logger.info(f"  seed[{i}]: id='{item.id}', title='{item.title}', category='{item.category}', course='{item.course}', year='{item.year}'")
         
@@ -806,9 +831,10 @@ class GraphBuilder:
                 data_a = item_data[item_a.id]
                 data_b = item_data[item_b.id]
                 
-                # Same category check
-                if data_a['norm_category'] != data_b['norm_category']:
-                    continue
+                # Same category check - skip for cross-category edges
+                # For personalized recommendations, we want cross-category edges
+                # For similar item finder, same-category filtering is applied separately
+                # So we build a connected graph with cross-category edges based on similarity
                 
                 # Jaccard similarity check
                 jaccard = GraphBuilder.calculate_jaccard_similarity(
@@ -821,10 +847,21 @@ class GraphBuilder:
                 same_year = (data_a['norm_year'] == data_b['norm_year'] and 
                             data_a['norm_year'] is not None)
                 
-                # Edge rule
-                if jaccard >= 0.3 or same_course or same_year:
-                    adjacency[item_a.id].append(item_b)
-                    adjacency[item_b.id].append(item_a)
+                # Edge rule: include cross-category edges for high similarity
+                # Same category: lower threshold (0.3) or attribute match
+                # Different category: higher threshold (0.5) for strong similarity
+                same_category = (data_a['norm_category'] == data_b['norm_category'])
+                
+                if same_category:
+                    # Same category: use original rule
+                    if jaccard >= 0.3 or same_course or same_year:
+                        adjacency[item_a.id].append(item_b)
+                        adjacency[item_b.id].append(item_a)
+                else:
+                    # Cross-category: only for strong keyword similarity
+                    if jaccard >= 0.5:
+                        adjacency[item_a.id].append(item_b)
+                        adjacency[item_b.id].append(item_a)
         
         # Sort adjacency lists by ID for determinism
         for item_id in adjacency:
@@ -895,21 +932,19 @@ class DiversitySelector:
     def select_diverse_recommendations(
         candidates: List[Tuple[Item, float]],
         top_k: int,
-        relevance_threshold: float = 0.2,
-        target_category: Optional[str] = None
-    ) -> List[Tuple[Item, float]]:
+        relevance_threshold: float = 0.2
+    ) -> List[Tuple[Item, float, float]]:
         """
         Iterative greedy selection with diversity penalties.
-        Returns (item, original_heuristic_score).
+        Returns (item, adjusted_score, original_heuristic_score).
 
         Args:
             candidates: List of (item, heuristic_score)
             top_k: Number of final recommendations
             relevance_threshold: Minimum score to apply diversity penalties (experimental)
-            target_category: Target category from user interaction (skip diversity penalty for this category)
 
         Returns:
-            List of (item, original_heuristic_score) for top_k diverse recommendations
+            List of (item, adjusted_score, original_heuristic_score) for top_k diverse recommendations
         """
         if not candidates:
             return []
@@ -922,7 +957,8 @@ class DiversitySelector:
         pool = sorted_candidates[:pool_size]
 
         if len(pool) <= top_k:
-            return pool[:top_k]
+            # No diversity selection needed, return original scores as adjusted
+            return [(item, score, score) for item, score in pool[:top_k]]
 
         selected = []
         selected_ids = set()
@@ -938,21 +974,16 @@ class DiversitySelector:
                     continue
 
                 # Calculate diversity penalties based on already-selected items
-                category_count = sum(1 for s_item, _ in selected if s_item.category == item.category)
-                type_count = sum(1 for s_item, _ in selected if s_item.type == item.type)
+                category_count = sum(1 for s_item, _, _ in selected if s_item.category == item.category)
+                type_count = sum(1 for s_item, _, _ in selected if s_item.type == item.type)
 
-                # Skip category penalty if this is the target_category (user explicitly wants this category)
-                if target_category and AttributeNormalizer.normalize_category(item.category) == target_category:
-                    category_penalty = 0.0
-                else:
-                    category_penalty = 0.05 * category_count
-
+                category_penalty = 0.05 * category_count
                 type_penalty = 0.03 * type_count
 
                 # Similarity penalty with already-selected items
                 similarity_penalty = 0.0
                 item_keywords = TextNormalizer.normalize_and_tokenize(item.get_combined_text())
-                for s_item, _ in selected:
+                for s_item, _, _ in selected:
                     s_keywords = TextNormalizer.normalize_and_tokenize(s_item.get_combined_text())
                     jaccard = GraphBuilder.calculate_jaccard_similarity(item_keywords, s_keywords)
                     similarity_penalty = max(similarity_penalty, 0.1 * jaccard)
@@ -966,7 +997,7 @@ class DiversitySelector:
                 # Track best candidate
                 if adjusted_score > best_adjusted_score:
                     best_adjusted_score = adjusted_score
-                    best_candidate = (item, original_score)
+                    best_candidate = (item, adjusted_score, original_score)
 
             if best_candidate:
                 selected.append(best_candidate)
@@ -1085,8 +1116,10 @@ class GBFSRecommender:
         logger.info(f"viewed_keywords (union): {viewed_keywords}")
         logger.info(f"viewed_keyword_sets count: {len(viewed_keyword_sets)}")
 
-        # Combined for target text (category extraction)
-        target_text = f"{user_interest} {search_history or ''} {viewed_items or ''}"
+        # Combined for target text (category extraction and seed selection)
+        # Include saved keywords in target_keywords for better seed selection
+        saved_text = ' '.join([f"{s.get('title', '')} {s.get('description', '')} {s.get('category', '')}" for s in (saved_items or [])])
+        target_text = f"{saved_text} {user_interest} {search_history or ''} {viewed_items or ''}"
         target_keywords = TextNormalizer.normalize_and_tokenize(target_text)
         
         logger.info(f"target_keywords: {target_keywords}")
@@ -1184,13 +1217,64 @@ class GBFSRecommender:
         stats.graph_density = graph_stats.graph_density
         stats.graph_connected_component_count = graph_stats.connected_component_count
         
-        # Search execution - collect 2× candidates for diversity selection
+        # Search execution - multi-start GBFS for multi-interest exploration
         search_start = time.perf_counter()
-        recommendations, component_restart_count, search_stats = self._gbfs_search(
-            adjacency, seeds, eligible_items, target_keywords, saved_keywords,
-            viewed_keywords, search_keywords, target_category, target_course,
-            target_year, top_k * 2, "personalized", viewed_keyword_sets
+        
+        # Group seeds by category for multi-start GBFS
+        seeds_by_category = {}
+        for seed in seeds:
+            norm_cat = AttributeNormalizer.normalize_category(seed.category)
+            if norm_cat not in seeds_by_category:
+                seeds_by_category[norm_cat] = []
+            seeds_by_category[norm_cat].append(seed)
+        
+        logger.info(f"seeds_by_category: {[(cat, len(s)) for cat, s in seeds_by_category.items()]}")
+        
+        # Run GBFS for each category group
+        all_candidates = {}  # Use dict to deduplicate by item ID
+        total_component_restarts = 0
+        total_nodes_generated = 0
+        total_nodes_popped = 0
+        total_unique_visited = 0
+        
+        for category, category_seeds in seeds_by_category.items():
+            logger.info(f"Running GBFS for category: {category} with {len(category_seeds)} seeds")
+            
+            # Collect candidates per category (ensure enough candidates for diversity)
+            # Collect top_k * 3 per category to ensure diverse candidates from each interest
+            category_top_k = max(top_k * 3, len(category_seeds) * 3)
+            
+            category_recommendations, component_restart_count, search_stats = self._gbfs_search(
+                adjacency, category_seeds, eligible_items, target_keywords, saved_keywords,
+                viewed_keywords, search_keywords, target_category, target_course,
+                target_year, category_top_k, "personalized", viewed_keyword_sets
+            )
+            
+            # Merge candidates, keeping highest score
+            for rec in category_recommendations:
+                if rec.item.id not in all_candidates or rec.similarity_score > all_candidates[rec.item.id].similarity_score:
+                    all_candidates[rec.item.id] = rec
+            
+            total_component_restarts += component_restart_count
+            total_nodes_generated += search_stats.nodes_generated
+            total_nodes_popped += search_stats.nodes_popped
+            total_unique_visited += search_stats.unique_nodes_visited
+        
+        # Convert to list and sort by score
+        merged_recommendations = list(all_candidates.values())
+        merged_recommendations.sort(key=lambda r: -r.similarity_score)
+        
+        # Take top 2× top_k for diversity selection
+        recommendations = merged_recommendations[:top_k * 2]
+        
+        # Aggregate search stats
+        search_stats = type(search_stats)(
+            nodes_generated=total_nodes_generated,
+            nodes_popped=total_nodes_popped,
+            unique_nodes_visited=total_unique_visited
         )
+        
+        logger.info(f"Multi-start GBFS: {len(seeds_by_category)} categories, {len(all_candidates)} unique candidates")
 
         # Convert Recommendations to (Item, float) tuples for diversity selection
         candidates = [(rec.item, rec.similarity_score) for rec in recommendations]
@@ -1201,24 +1285,25 @@ class GBFSRecommender:
 
         # Apply diversity selection (experimental)
         diverse_candidates = DiversitySelector.select_diverse_recommendations(
-            candidates, top_k, relevance_threshold=0.2, target_category=target_category
+            candidates, top_k, relevance_threshold=0.2
         )
 
         # Convert back to Recommendation objects
+        # Use adjusted_score as similarity_score for display consistency with ranking
         diverse_recommendations = [
-            Recommendation(item=item, similarity_score=score, rank=i+1)
-            for i, (item, score) in enumerate(diverse_candidates)
+            Recommendation(item=item, similarity_score=adjusted_score, rank=i+1)
+            for i, (item, adjusted_score, original_score) in enumerate(diverse_candidates)
         ]
         
         logger.info(f"=== DEBUG: After diversity selection ===")
-        for i, rec in enumerate(diverse_recommendations[:10]):
-            logger.info(f"  diverse[{i}]: id='{rec.item.id}', title='{rec.item.title}', category='{rec.item.category}', score={rec.similarity_score:.4f}")
+        for i, (item, adjusted_score, original_score) in enumerate(diverse_candidates[:10]):
+            logger.info(f"  diverse[{i}]: id='{item.id}', title='{item.title}', category='{item.category}', adjusted_score={adjusted_score:.4f}, original_score={original_score:.4f}")
 
         stats.search_time = time.perf_counter() - search_start
-        stats.component_restart_count = component_restart_count
-        stats.nodes_generated = search_stats.nodes_generated
-        stats.nodes_popped = search_stats.nodes_popped
-        stats.unique_nodes_visited = search_stats.unique_nodes_visited
+        stats.component_restart_count = total_component_restarts
+        stats.nodes_generated = total_nodes_generated
+        stats.nodes_popped = total_nodes_popped
+        stats.unique_nodes_visited = total_unique_visited
 
         stats.total_time = time.perf_counter() - start_time
 
@@ -1555,21 +1640,8 @@ class GBFSRecommender:
             if not unvisited_items:
                 break
             
-            # Prioritize category-matched items for component restart when target_category is set
-            if target_category and search_type == "personalized":
-                category_matched_unvisited = [
-                    item for item in unvisited_items
-                    if AttributeNormalizer.normalize_category(item.category) == target_category
-                ]
-                if category_matched_unvisited:
-                    # Select lowest-ID category-matched item as new component root
-                    new_root = min(category_matched_unvisited, key=lambda x: x.id)
-                else:
-                    # Fall back to lowest-ID unvisited item
-                    new_root = min(unvisited_items, key=lambda x: x.id)
-            else:
-                # Select lowest-ID unvisited item as new component root
-                new_root = min(unvisited_items, key=lambda x: x.id)
+            # Select lowest-ID unvisited item as new component root
+            new_root = min(unvisited_items, key=lambda x: x.id)
             component_restart_count += 1
             
             # Calculate heuristic for new root

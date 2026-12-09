@@ -9,7 +9,7 @@ class Recommendation {
   final Item item;
   final int rank;
   final double similarityScore;
-  final String recommendationType; // 'text_match' or 'fallback'
+  final String recommendationType; // 'text_match', 'fallback', or 'heuristic_match'
 
   Recommendation({
     required this.item,
@@ -45,6 +45,9 @@ class RecommendationService {
     required String userInterest,
     String? searchHistory,
     String? viewedItems,
+    List<Map<String, dynamic>>? savedItems,
+    List<Map<String, dynamic>>? viewedItemsStructured,
+    List<Map<String, dynamic>>? searchHistoryStructured,
     String? userId,
     String? userCourse,
     String? userYear,
@@ -66,6 +69,10 @@ class RecommendationService {
         'user_interest': userInterest,
         if (searchHistory != null && searchHistory.isNotEmpty) 'search_history': searchHistory,
         if (viewedItems != null && viewedItems.isNotEmpty) 'viewed_items': viewedItems,
+        if (savedItems != null && savedItems.isNotEmpty) 'saved_items': savedItems,
+        // New structured interaction records
+        if (searchHistoryStructured != null && searchHistoryStructured.isNotEmpty) 'search_history_structured': searchHistoryStructured,
+        if (viewedItemsStructured != null && viewedItemsStructured.isNotEmpty) 'viewed_items_structured': viewedItemsStructured,
         if (userId != null && userId.isNotEmpty) 'user_id': userId,
         if (userCourse != null && userCourse.isNotEmpty) 'user_course': userCourse,
         if (userYear != null && userYear.isNotEmpty) 'user_year': userYear,
@@ -73,6 +80,36 @@ class RecommendationService {
         'top_k': topK,
         'marketplace_items': marketplaceItemsJson,
       };
+
+      debugPrint('=== DEBUG: Outgoing POST /recommend payload ===');
+      debugPrint('user_interest: "$userInterest"');
+      debugPrint('search_history: ${searchHistory ?? "null"}');
+      debugPrint('viewed_items: ${viewedItems ?? "null"}');
+      debugPrint('saved_items count: ${savedItems?.length ?? 0}');
+      if (savedItems != null && savedItems.isNotEmpty) {
+        for (var i = 0; i < savedItems.length; i++) {
+          debugPrint('  saved[$i]: title="${savedItems[i]['title']}", category="${savedItems[i]['category']}"');
+        }
+      }
+      debugPrint('search_history_structured count: ${searchHistoryStructured?.length ?? 0}');
+      if (searchHistoryStructured != null && searchHistoryStructured.isNotEmpty) {
+        for (var i = 0; i < searchHistoryStructured.length; i++) {
+          debugPrint('  search_structured[$i]: query="${searchHistoryStructured[i]['query']}"');
+        }
+      }
+      debugPrint('viewed_items_structured count: ${viewedItemsStructured?.length ?? 0}');
+      if (viewedItemsStructured != null && viewedItemsStructured.isNotEmpty) {
+        for (var i = 0; i < viewedItemsStructured.length; i++) {
+          debugPrint('  viewed_structured[$i]: title="${viewedItemsStructured[i]['title']}", category="${viewedItemsStructured[i]['category']}"');
+        }
+      }
+      debugPrint('user_id: ${userId ?? "null"}');
+      debugPrint('user_course: ${userCourse ?? "null"}');
+      debugPrint('user_year: ${userYear ?? "null"}');
+      debugPrint('preferred_type: ${preferredType ?? "null"}');
+      debugPrint('top_k: $topK');
+      debugPrint('marketplace_items count: ${marketplaceItemsJson.length}');
+      debugPrint('=== END DEBUG payload ===');
 
       debugPrint('RecommendationService.getRecommendations: sending request to $baseUrl/recommend');
 
@@ -87,6 +124,15 @@ class RecommendationService {
 
       if (response.statusCode == 200) {
         final List<dynamic> responseData = jsonDecode(response.body);
+        
+        debugPrint('=== DEBUG: /recommend response ===');
+        debugPrint('Response count: ${responseData.length}');
+        for (var i = 0; i < responseData.length && i < 10; i++) {
+          final rec = responseData[i];
+          debugPrint('  [$i] item_id="${rec['item_id']}", rank=${rec['rank']}, score=${rec['similarity_score']}, type=${rec['recommendation_type']}');
+        }
+        debugPrint('=== END DEBUG response ===');
+        
         return _parseRecommendations(responseData, marketplaceItems);
       } else {
         debugPrint('Recommendation API error: ${response.statusCode} - ${response.body}');

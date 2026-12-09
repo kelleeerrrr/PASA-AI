@@ -134,8 +134,10 @@ class UserHistoryService extends ChangeNotifier {
       _searchHistory = _searchHistory.sublist(0, _maxSearchHistory);
     }
 
-    await _saveHistory();
+    // Notify listeners immediately so UI reacts to history change
     notifyListeners();
+    // Persist asynchronously (don't await to avoid blocking UI)
+    _saveHistory();
   }
 
   /// Record a viewed item.
@@ -162,8 +164,10 @@ class UserHistoryService extends ChangeNotifier {
       _viewHistory = _viewHistory.sublist(0, _maxViewHistory);
     }
 
-    await _saveHistory();
+    // Notify listeners immediately so UI reacts to history change
     notifyListeners();
+    // Persist asynchronously (don't await to avoid blocking UI)
+    _saveHistory();
   }
 
   /// Build a combined interest profile from search and view history.

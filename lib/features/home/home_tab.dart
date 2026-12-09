@@ -33,6 +33,7 @@ class _HomeTabState extends State<HomeTab> {
   bool _recommendationsLoading = false;
   String? _recommendationsError;
   Timer? _debounceTimer;
+  int _pendingRecommendationRequestId = 0;
 
   static const _typeFilters = <ListingType?>[null, ListingType.free, ListingType.swap, ListingType.sell];
   static const _chipPadding = EdgeInsets.symmetric(horizontal: 16);
@@ -145,6 +146,10 @@ class _HomeTabState extends State<HomeTab> {
       return;
     }
 
+    // Increment request ID for deduplication
+    final currentRequestId = ++_pendingRecommendationRequestId;
+    debugPrint('_loadRecommendations: request ID=$currentRequestId');
+
     final currentQuery = _query.trim();
     final currentCourse = authService.course;
     final currentYear = authService.year;
@@ -169,10 +174,17 @@ class _HomeTabState extends State<HomeTab> {
 
     try {
       debugPrint('_loadRecommendations: calling RecommendationService with ${itemsService.items.length} items');
+      final savedItems = _getSavedItemsRecords();
+      final viewedItemsStructured = _getViewedItemsStructured();
+      final searchHistoryStructured = _getSearchHistoryStructured();
+      
       final recommendations = await recommendationService.getRecommendations(
         userInterest: userInterest,
         searchHistory: searchHistory.isNotEmpty ? searchHistory : null,
         viewedItems: viewedItems.isNotEmpty ? viewedItems : null,
+        savedItems: savedItems.isNotEmpty ? savedItems : null,
+        viewedItemsStructured: viewedItemsStructured.isNotEmpty ? viewedItemsStructured : null,
+        searchHistoryStructured: searchHistoryStructured.isNotEmpty ? searchHistoryStructured : null,
         userId: authService.profile?.id,
         userCourse: currentCourse.isNotEmpty ? currentCourse : null,
         userYear: currentYear.isNotEmpty ? currentYear : null,
@@ -180,15 +192,20 @@ class _HomeTabState extends State<HomeTab> {
         marketplaceItems: itemsService.items,
       );
 
-      if (mounted) {
+      // Only update if this is still the most recent request
+      if (mounted && currentRequestId == _pendingRecommendationRequestId) {
         setState(() {
           _recommendations = recommendations;
           _recommendationsLoading = false;
         });
+        debugPrint('_loadRecommendations: request ID=$currentRequestId completed successfully');
+      } else {
+        debugPrint('_loadRecommendations: request ID=$currentRequestId ignored (superseded by newer request)');
       }
     } catch (e) {
       debugPrint('_loadRecommendations: error - $e');
-      if (mounted) {
+      // Only update error state if this is still the most recent request
+      if (mounted && currentRequestId == _pendingRecommendationRequestId) {
         setState(() {
           _recommendationsError = 'Could not load recommendations';
           _recommendationsLoading = false;
@@ -215,6 +232,60 @@ class _HomeTabState extends State<HomeTab> {
     
     // Refresh recommendations with updated history
     _loadRecommendations();
+  }
+
+  List<Map<String, dynamic>> _getSavedItemsRecords() {
+    // Build saved items as structured records with deduplication
+    final savedItems = itemsService.savedItems;
+    final viewedIds = userHistoryService.viewHistory.map((v) => v.id).toSet();
+    
+    // Deduplicate: if item is both saved and viewed, keep saved (stronger signal)
+    final dedupedSaved = savedItems.where((item) => !viewedIds.contains(item.id));
+    
+    return dedupedSaved.map((item) => {
+      'id': item.id,
+      'title': item.title,
+      'description': item.description,
+      'category': item.category,
+      'course': item.course,
+      'year': item.year,
+      'type': item.type.name,
+    }).toList();
+  }
+
+  List<Map<String, dynamic>> _getViewedItemsStructured() {
+    // Build viewed items as structured records
+    final viewedRecords = userHistoryService.viewHistory.map((viewed) => {
+      'id': viewed.id,
+      'title': viewed.title,
+      'description': viewed.description,
+      'category': viewed.category,
+      'course': viewed.course,
+      'year': viewed.year,
+    }).toList();
+    
+    debugPrint('=== DEBUG: _getViewedItemsStructured ===');
+    debugPrint('Total viewed records: ${viewedRecords.length}');
+    for (var i = 0; i < viewedRecords.length; i++) {
+      debugPrint('  [$i] id=${viewedRecords[i]['id']}, title="${viewedRecords[i]['title']}", category="${viewedRecords[i]['category']}"');
+    }
+    
+    return viewedRecords;
+  }
+
+  List<Map<String, dynamic>> _getSearchHistoryStructured() {
+    // Build search history as structured records
+    final searchRecords = userHistoryService.searchHistory.map((search) => {
+      'query': search.query,
+    }).toList();
+    
+    debugPrint('=== DEBUG: _getSearchHistoryStructured ===');
+    debugPrint('Total search records: ${searchRecords.length}');
+    for (var i = 0; i < searchRecords.length; i++) {
+      debugPrint('  [$i] query="${searchRecords[i]['query']}"');
+    }
+    
+    return searchRecords;
   }
 
   @override
