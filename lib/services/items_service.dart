@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../core/constants/app_constants.dart';
 import '../models/item.dart';
@@ -66,6 +68,13 @@ class ItemsService extends ChangeNotifier {
         for (final r in [...results[0], ...results[2]])
           r['id'] as String: Item.fromMap(r, currentUserId: uid, saved: saved.contains(r['id'])),
       };
+      
+      // Load and merge sample listings
+      final sampleItems = await _loadSampleListings();
+      for (final item in sampleItems) {
+        byId[item.id] = item;
+      }
+      
       items = byId.values.toList();
       state = LoadState.ready;
       notifyListeners();
@@ -108,6 +117,55 @@ class ItemsService extends ChangeNotifier {
 
   List<Item> get savedItems => items.where((i) => i.saved && i.status == ItemStatus.active).toList();
   List<Item> myItems(ItemStatus s) => items.where((i) => i.mine && i.status == s).toList();
+
+  /// Load sample listings from local JSON file.
+  /// These are merged with Supabase listings but never uploaded to the database.
+  Future<List<Item>> _loadSampleListings() async {
+    try {
+      final String jsonString = await rootBundle.loadString('assets/sample_listings.json');
+      final List<dynamic> jsonData = jsonDecode(jsonString);
+      
+      return jsonData.map((json) {
+        // Convert JSON to Item, marking as sample to prevent DB operations
+        return Item(
+          id: json['id'] as String,
+          title: json['title'] as String,
+          description: json['description'] as String,
+          category: json['category'] as String,
+          course: json['course'] as String,
+          year: json['year'] as String,
+          condition: json['condition'] as String,
+          ownerName: json['owner_name'] as String,
+          ownerInfo: '${json['course'] ?? ''} ${json['year'] ?? ''}',
+          ownerId: null, // No real owner ID to prevent DB operations
+          photoUrl: null,
+          type: _parseListingType(json['type'] as String),
+          price: (json['price'] as num).toDouble(),
+          worth: (json['worth'] as num).toDouble(),
+          swapFor: json['swap_for'] as String?,
+          mine: false, // Never marked as mine for current user
+          status: ItemStatus.active,
+          saved: false, // Never saved to prevent DB operations
+        );
+      }).toList();
+    } catch (e) {
+      debugPrint('Failed to load sample listings: $e');
+      return [];
+    }
+  }
+
+  ListingType _parseListingType(String type) {
+    switch (type.toLowerCase()) {
+      case 'sell':
+        return ListingType.sell;
+      case 'swap':
+        return ListingType.swap;
+      case 'free':
+        return ListingType.free;
+      default:
+        return ListingType.sell;
+    }
+  }
   /// My items that were given away, swapped or sold.
   List<Item> get passedOnItems => items.where((i) => i.mine && i.status != ItemStatus.active).toList();
   int get passedOnCount => items.where((i) => i.mine && i.status != ItemStatus.active).length;
@@ -172,6 +230,14 @@ class ItemsService extends ChangeNotifier {
   Future<String?> toggleSave(Item i) async {
     final uid = _userId;
     if (uid == null) return _loggedOut;
+    
+    // Prevent saving sample items (their IDs are not valid UUIDs for Supabase)
+    if (i.id.startsWith('sample_')) {
+      i.saved = !i.saved;
+      notifyListeners();
+      return 'Sample items cannot be saved to the database';
+    }
+    
     i.saved = !i.saved;
     notifyListeners();
     try {

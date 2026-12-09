@@ -9,32 +9,24 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import List, Optional
 from enum import Enum
+import logging
+
+# Configure logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 try:
-    from .recommender import ItemRecommender, get_sbert_model
+    from .gbfs_recommender import GBFSRecommender
     from .data_loader import Item, ListingType, ItemStatus
 except ImportError:
-    from recommender import ItemRecommender, get_sbert_model
+    from gbfs_recommender import GBFSRecommender
     from data_loader import Item, ListingType, ItemStatus
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """
-    Lifespan context manager to pre-load the SBERT model on startup.
-    This ensures the first API request is fast.
-    """
-    # Load SBERT model on startup
-    get_sbert_model()
-    yield
-    # Cleanup (if needed) goes here
 
 
 app = FastAPI(
     title="PASA Recommendation API",
-    description="AI-based item recommendations using Sentence-BERT (SBERT) and cosine similarity",
-    version="1.0.0",
-    lifespan=lifespan
+    description="AI-based item recommendations using Greedy Best-First Search (GBFS)",
+    version="2.0.0"
 )
 
 # Add CORS middleware for local development
@@ -82,12 +74,28 @@ class MarketplaceItem(BaseModel):
     status: ItemStatusEnum = ItemStatusEnum.ACTIVE
 
 
+class InteractionRecord(BaseModel):
+    """Structured interaction record for a single item interaction."""
+    id: Optional[str] = Field(None, description="Item ID (optional for search records)")
+    title: Optional[str] = Field(None, description="Item title")
+    description: Optional[str] = Field(None, description="Item description")
+    category: Optional[str] = Field(None, description="Item category")
+    course: Optional[str] = Field(None, description="Item course")
+    year: Optional[str] = Field(None, description="Item year")
+    query: Optional[str] = Field(None, description="Search query (for search records)")
+    timestamp: Optional[str] = Field(None, description="Interaction timestamp (ISO 8601)")
+
+
 class RecommendationRequest(BaseModel):
     """Request model for recommendation endpoint."""
     user_id: Optional[str] = None
     user_interest: str = Field(default="", description="User's search interest (can be empty if history is provided)")
-    search_history: Optional[str] = Field(None, description="User's recent search history")
-    viewed_items: Optional[str] = Field(None, description="User's recently viewed item details")
+    search_history: Optional[str] = Field(None, description="User's recent search history (legacy string format)")
+    viewed_items: Optional[str] = Field(None, description="User's recently viewed item details (legacy string format)")
+    saved_items: Optional[List[dict]] = Field(None, description="List of saved item records with id, title, description, category, course, year, type")
+    # New structured interaction records
+    search_history_structured: Optional[List[InteractionRecord]] = Field(None, description="Structured search history records")
+    viewed_items_structured: Optional[List[InteractionRecord]] = Field(None, description="Structured viewed item records")
     user_course: Optional[str] = None
     user_year: Optional[str] = None
     preferred_type: Optional[str] = Field(None, pattern="^(sell|swap|free)$", description="Preferred listing type: sell, swap, or free")
@@ -135,7 +143,7 @@ def convert_to_item(marketplace_item: MarketplaceItem) -> Item:
 @app.post("/recommend", response_model=List[RecommendationResponse])
 def recommend(request: RecommendationRequest):
     """
-    Generate item recommendations based on user interest and profile.
+    Generate item recommendations based on user interest and profile using GBFS.
     
     Args:
         request: RecommendationRequest containing user profile and marketplace items
@@ -143,52 +151,99 @@ def recommend(request: RecommendationRequest):
     Returns:
         List of recommendations with item_id, rank, similarity_score, and recommendation_type
     """
+    logger.info("=== DEBUG: /recommend endpoint received ===")
+    logger.info(f"user_interest: '{request.user_interest}'")
+    logger.info(f"search_history: {request.search_history}")
+    logger.info(f"viewed_items: {request.viewed_items}")
+    logger.info(f"saved_items count: {len(request.saved_items) if request.saved_items else 0}")
+    logger.info(f"search_history_structured count: {len(request.search_history_structured) if request.search_history_structured else 0}")
+    logger.info(f"viewed_items_structured count: {len(request.viewed_items_structured) if request.viewed_items_structured else 0}")
+    
+    if request.search_history_structured:
+        for i, rec in enumerate(request.search_history_structured):
+            logger.info(f"  search_structured[{i}]: query='{rec.query}'")
+    
+    if request.viewed_items_structured:
+        for i, rec in enumerate(request.viewed_items_structured):
+            logger.info(f"  viewed_structured[{i}]: title='{rec.title}', category='{rec.category}'")
+    
+    if request.saved_items:
+        for i, item in enumerate(request.saved_items):
+            logger.info(f"  saved[{i}]: title='{item.get('title')}', category='{item.get('category')}'")
+    
+    logger.info(f"user_id: {request.user_id}")
+    logger.info(f"user_course: {request.user_course}")
+    logger.info(f"user_year: {request.user_year}")
+    logger.info(f"preferred_type: {request.preferred_type}")
+    logger.info(f"top_k: {request.top_k}")
+    logger.info(f"marketplace_items count: {len(request.marketplace_items)}")
+    logger.info("=== END DEBUG request ===")
+    
     try:
         # Convert marketplace items to internal Item model
         items = [convert_to_item(item) for item in request.marketplace_items]
         
-        # Create recommender with current marketplace items
-        recommender = ItemRecommender(items)
+        # Create GBFS recommender with current marketplace items
+        recommender = GBFSRecommender(items)
         
         # Convert preferred_type if provided
         preferred_type = None
         if request.preferred_type:
             preferred_type = ListingType(request.preferred_type)
         
-        # Get recommendations with explicit history weighting
-        recommendations, _ = recommender.recommend(
+        # Convert structured interaction records to dict format for GBFS
+        search_history_structured = None
+        if request.search_history_structured:
+            search_history_structured = [rec.model_dump() for rec in request.search_history_structured]
+        
+        viewed_items_structured = None
+        if request.viewed_items_structured:
+            viewed_items_structured = [rec.model_dump() for rec in request.viewed_items_structured]
+        
+        # Get recommendations using GBFS
+        recommendations, stats = recommender.recommend(
             user_interest=request.user_interest,
             search_history=request.search_history,
             viewed_items=request.viewed_items,
+            saved_items=request.saved_items,
+            search_history_structured=search_history_structured,
+            viewed_items_structured=viewed_items_structured,
             user_course=request.user_course,
             user_year=request.user_year,
             user_id=request.user_id,
             preferred_type=preferred_type,
-            top_k=request.top_k,
-            category_boost=True,
-            course_boost=True
+            top_k=request.top_k
         )
         
+        logger.info("=== DEBUG: GBFS results ===")
+        logger.info(f"Recommendations count: {len(recommendations)}")
+        for i, rec in enumerate(recommendations[:10]):
+            logger.info(f"  [{i}] item_id='{rec.item.id}', title='{rec.item.title}', category='{rec.item.category}', course='{rec.item.course}', year='{rec.item.year}', score={rec.similarity_score:.4f}")
+        logger.info(f"Search stats: nodes_generated={stats.nodes_generated}, nodes_popped={stats.nodes_popped}, unique_nodes_visited={stats.unique_nodes_visited}")
+        logger.info("=== END DEBUG results ===")
+        
         # Convert to response format
+        # similarity_score now represents heuristic relevance score
         response = []
         for rec in recommendations:
             response.append(RecommendationResponse(
                 item_id=rec.item.id,
                 rank=rec.rank,
                 similarity_score=rec.similarity_score,
-                recommendation_type="text_match" if rec.similarity_score > 0 else "fallback"
+                recommendation_type="heuristic_match"
             ))
         
         return response
         
     except Exception as e:
+        logger.error(f"Recommendation error: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Recommendation error: {str(e)}")
 
 
 @app.post("/similar-items", response_model=List[RecommendationResponse])
 def similar_items(request: SimilarItemsRequest):
     """
-    Find items similar to a specific reference item.
+    Find items similar to a specific reference item using GBFS.
     
     Args:
         request: SimilarItemsRequest containing reference item ID and marketplace items
@@ -200,24 +255,25 @@ def similar_items(request: SimilarItemsRequest):
         # Convert marketplace items to internal Item model
         items = [convert_to_item(item) for item in request.marketplace_items]
         
-        # Create recommender with current marketplace items
-        recommender = ItemRecommender(items)
+        # Create GBFS recommender with current marketplace items
+        recommender = GBFSRecommender(items)
         
-        # Get similar items using the existing function
-        recommendations, _ = recommender.recommend_similar_to_item(
+        # Get similar items using GBFS
+        recommendations, stats = recommender.recommend_similar_to_item(
             reference_item_id=request.reference_item_id,
             user_id=request.user_id,
             top_k=request.top_k
         )
         
         # Convert to response format
+        # similarity_score now represents heuristic relevance score
         response = []
         for rec in recommendations:
             response.append(RecommendationResponse(
                 item_id=rec.item.id,
                 rank=rec.rank,
                 similarity_score=rec.similarity_score,
-                recommendation_type="text_match" if rec.similarity_score > 0 else "fallback"
+                recommendation_type="heuristic_match"
             ))
         
         return response
@@ -237,11 +293,11 @@ def root():
     """Root endpoint with API information."""
     return {
         "name": "PASA Recommendation API",
-        "version": "1.0.0",
-        "description": "AI-based item recommendations using Sentence-BERT (SBERT) and cosine similarity",
+        "version": "2.0.0",
+        "description": "AI-based item recommendations using Greedy Best-First Search (GBFS)",
         "endpoints": {
-            "POST /recommend": "Generate item recommendations based on user interest",
-            "POST /similar-items": "Find items similar to a specific reference item",
+            "POST /recommend": "Generate item recommendations based on user interest using GBFS",
+            "POST /similar-items": "Find items similar to a specific reference item using GBFS",
             "GET /health": "Health check"
         }
     }

@@ -6,9 +6,13 @@ Classical AI search algorithm for item recommendations.
 import time
 import re
 import heapq
+import logging
 from typing import List, Optional, Tuple, Dict, Set
 from dataclasses import dataclass, field
 from collections import deque
+
+# Configure logging
+logger = logging.getLogger(__name__)
 
 try:
     from ai_recommendation.data_loader import Item, ListingType, ItemStatus
@@ -19,10 +23,15 @@ except ImportError:
 # Category alias mapping for normalization
 CATEGORY_ALIASES = {
     "textbook": "textbooks",
+    "textbooks": "textbooks",
     "lab gown": "lab gowns",
+    "lab gowns": "lab gowns",
     "uniform": "uniforms",
+    "uniforms": "uniforms",
     "calculator": "calculators",
+    "calculators": "calculators",
     "drafting tool": "drafting tools",
+    "drafting tools": "drafting tools",
 }
 
 
@@ -161,6 +170,10 @@ class AttributeNormalizer:
         if not normalized:
             return None
         
+        # Handle "all courses" as a special case
+        if normalized == "all courses":
+            return None  # Treat as no course restriction
+        
         return normalized
     
     @staticmethod
@@ -196,63 +209,131 @@ class HeuristicCalculator:
     
     @staticmethod
     def calculate_keyword_score(
-        target_keywords: Set[str], 
+        target_keywords: Set[str],
         item_keywords: Set[str]
     ) -> float:
         """
         Calculate keyword score.
-        
+
         keyword_score = |target_keywords ∩ item_keywords| / |target_keywords|
-        
+
         Args:
             target_keywords: Set of target keywords
             item_keywords: Set of item keywords
-            
+
         Returns:
             Keyword score in range [0, 1]
         """
         if not target_keywords:
             return 0.0
-        
+
         intersection = target_keywords & item_keywords
         return len(intersection) / len(target_keywords)
-    
+
+    @staticmethod
+    def calculate_weighted_keyword_score(
+        item_keywords: Set[str],
+        saved_keywords: Set[str],
+        viewed_keywords: Set[str],
+        search_keywords: Set[str],
+        viewed_keyword_sets: Optional[List[Set[str]]] = None
+    ) -> float:
+        """
+        Calculate weighted keyword score with improved normalization to avoid dilution.
+
+        When viewed_keyword_sets is provided (structured records), calculates score per viewed item
+        and uses the maximum to avoid dilution from diverse interests.
+
+        When viewed_keyword_sets is None (legacy), uses union-based normalization.
+
+        Weights: saved=2.0, viewed=1.0, search=1.0
+
+        Args:
+            item_keywords: Item's keyword set
+            saved_keywords: Saved item keywords
+            viewed_keywords: Viewed item keywords (legacy combined set)
+            search_keywords: Search history keywords
+            viewed_keyword_sets: List of individual viewed item keyword sets (optional)
+
+        Returns:
+            Weighted keyword score in range [0, 1]
+        """
+        saved_overlap = len(saved_keywords & item_keywords)
+        search_overlap = len(search_keywords & item_keywords)
+        
+        # If structured viewed keyword sets are provided, use max-based scoring
+        if viewed_keyword_sets:
+            # Calculate overlap with each viewed item separately
+            viewed_overlaps = [len(viewed_set & item_keywords) for viewed_set in viewed_keyword_sets]
+            max_viewed_overlap = max(viewed_overlaps) if viewed_overlaps else 0
+            
+            # Use max of individual set sizes as denominator to avoid dilution
+            max_viewed_size = max(len(s) for s in viewed_keyword_sets) if viewed_keyword_sets else 1
+            saved_size = len(saved_keywords)
+            search_size = len(search_keywords)
+            
+            # Use the maximum individual set size as normalization factor
+            total_unique = max(saved_size, max_viewed_size, search_size, 1)
+            
+            weighted_overlap = (2.0 * saved_overlap + 1.0 * max_viewed_overlap + 1.0 * search_overlap)
+            score = min(weighted_overlap / total_unique, 1.0)
+            
+            logger.info(f"  weighted_score (structured): saved_overlap={saved_overlap}, max_viewed_overlap={max_viewed_overlap}, search_overlap={search_overlap}, total_unique={total_unique}, score={score:.4f}")
+            return score
+        else:
+            # Legacy union-based normalization
+            viewed_overlap = len(viewed_keywords & item_keywords)
+            total_unique = len(saved_keywords | viewed_keywords | search_keywords)
+            
+            if total_unique > 0:
+                weighted_overlap = (2.0 * saved_overlap + 1.0 * viewed_overlap + 1.0 * search_overlap)
+                score = weighted_overlap / total_unique
+                logger.info(f"  weighted_score (legacy): saved_overlap={saved_overlap}, viewed_overlap={viewed_overlap}, search_overlap={search_overlap}, total_unique={total_unique}, score={score:.4f}")
+                return score
+            return 0.0
+
     @staticmethod
     def calculate_personalized_heuristic(
         item_keywords: Set[str],
-        target_keywords: Set[str],
+        saved_keywords: Set[str],
+        viewed_keywords: Set[str],
+        search_keywords: Set[str],
         target_category: Optional[str],
         item_category: str,
         target_course: Optional[str],
         item_course: str,
         target_year: Optional[str],
-        item_year: str
+        item_year: str,
+        viewed_keyword_sets: Optional[List[Set[str]]] = None
     ) -> float:
         """
         Calculate heuristic for Personalized Recommendations.
-        
+
         h = (0.6 × keyword_score) + (0.2 × category_score) + (0.1 × course_score) + (0.1 × year_score)
-        
+
         Args:
             item_keywords: Item's keyword set
-            target_keywords: Target keyword set
+            saved_keywords: Saved item keywords
+            viewed_keywords: Viewed item keywords
+            search_keywords: Search history keywords
             target_category: Normalized target category
             item_category: Item's category (will be normalized)
             target_course: Normalized target course
             item_course: Item's course (will be normalized)
             target_year: Target year
             item_year: Item's year
-            
+            viewed_keyword_sets: List of individual viewed item keyword sets (optional)
+
         Returns:
             Heuristic score in range [0, 1]
         """
         # Normalize attributes
         norm_item_category = AttributeNormalizer.normalize_category(item_category)
         norm_item_course = AttributeNormalizer.normalize_course(item_course)
-        
-        # Keyword score
-        keyword_score = HeuristicCalculator.calculate_keyword_score(
-            target_keywords, item_keywords
+
+        # Keyword score (weighted)
+        keyword_score = HeuristicCalculator.calculate_weighted_keyword_score(
+            item_keywords, saved_keywords, viewed_keywords, search_keywords, viewed_keyword_sets
         )
         
         # Category score
@@ -276,7 +357,16 @@ class HeuristicCalculator:
             year_score = 0.0
         
         # Combine with weights
-        h = (0.6 * keyword_score) + (0.2 * category_score) + (0.1 * course_score) + (0.1 * year_score)
+        # When target_category is set and matched, boost the score significantly
+        # This ensures category-matched items are prioritized even without keyword overlap
+        if target_category and norm_item_category == target_category:
+            # Category match: give strong preference
+            h = (0.3 * keyword_score) + (0.5 * category_score) + (0.1 * course_score) + (0.1 * year_score)
+        else:
+            # No category match: use standard weights
+            h = (0.6 * keyword_score) + (0.2 * category_score) + (0.1 * course_score) + (0.1 * year_score)
+        
+        logger.debug(f"    calculate_personalized_heuristic: keyword={keyword_score:.4f}, category={category_score:.4f}, course={course_score:.4f}, year={year_score:.4f}, h={h:.4f}")
         
         return h
     
@@ -435,42 +525,59 @@ class SeedSelector:
             )
             item_scores.append((item, keyword_score))
         
+        # Priority: category match > keyword score > other attributes
+        seeds = []
+        
+        # First, add category matches if target_category is set
+        # Category matches override course filtering - if user viewed uniforms, show uniforms regardless of course
+        if target_category:
+            category_matches = [
+                (item, 0.0) for item in eligible_items
+                if AttributeNormalizer.normalize_category(item.category) == target_category
+            ]
+            category_matches.sort(key=lambda x: x[0].id)
+            seeds.extend(category_matches)
+        
+        # If category matches filled all slots, return
+        if len(seeds) >= max_seeds:
+            selected_items = [s[0] for s in seeds[:max_seeds]]
+            logger.info(f"select_personalized_seeds: target_category={target_category}, target_course={target_course}, target_year={target_year}")
+            logger.info(f"  category_matches filled all seeds: {len(category_matches)}")
+            for i, item in enumerate(selected_items):
+                logger.info(f"  seed[{i}]: id='{item.id}', title='{item.title}', category='{item.category}', course='{item.course}', year='{item.year}'")
+            return selected_items
+        
+        # Remove category-matched items from consideration for keyword scoring
+        category_matched_ids = {item.id for item, score in seeds}
+        remaining_for_keywords = [
+            (item, score) for item, score in item_scores 
+            if item.id not in category_matched_ids
+        ]
+        
         # Primary seeds: keyword_score >= threshold
         primary_seeds = [
-            (item, score) for item, score in item_scores 
+            (item, score) for item, score in remaining_for_keywords 
             if score >= threshold
         ]
         primary_seeds.sort(key=lambda x: (-x[1], x[0].id))
         
         # Fill remaining slots with positive scores below threshold
         fill_seeds = [
-            (item, score) for item, score in item_scores 
+            (item, score) for item, score in remaining_for_keywords 
             if 0 < score < threshold and item not in [s[0] for s in primary_seeds]
         ]
         fill_seeds.sort(key=lambda x: (-x[1], x[0].id))
         
-        # Combine
-        seeds = primary_seeds + fill_seeds
+        # Combine category matches with keyword-based seeds
+        seeds.extend(primary_seeds + fill_seeds)
         
         # If still need more seeds, use attribute matches
-        if len(seeds) < max_seeds:
+        # Only use course/year matching if we don't have a strong category signal
+        if len(seeds) < max_seeds and not target_category:
             remaining_items = [
                 item for item in eligible_items 
                 if item not in [s[0] for s in seeds]
             ]
-            
-            # Category match
-            if target_category and len(seeds) < max_seeds:
-                category_matches = [
-                    (item, 0.0) for item in remaining_items
-                    if AttributeNormalizer.normalize_category(item.category) == target_category
-                ]
-                category_matches.sort(key=lambda x: x[0].id)
-                seeds.extend(category_matches)
-                remaining_items = [
-                    item for item in remaining_items 
-                    if item not in [s[0] for s in category_matches]
-                ]
             
             # Course match
             if target_course and len(seeds) < max_seeds:
@@ -496,6 +603,11 @@ class SeedSelector:
         
         # Extract items and limit to max_seeds
         selected_items = [s[0] for s in seeds[:max_seeds]]
+        
+        logger.info(f"select_personalized_seeds: target_category={target_category}, target_course={target_course}, target_year={target_year}")
+        logger.info(f"  primary_seeds: {len(primary_seeds)}, fill_seeds: {len(fill_seeds)}, category_matches: {len([s for s in seeds if s[1] == 0.0 and AttributeNormalizer.normalize_category(s[0].category) == target_category]) if target_category else 0}")
+        for i, item in enumerate(selected_items):
+            logger.info(f"  seed[{i}]: id='{item.id}', title='{item.title}', category='{item.category}', course='{item.course}', year='{item.year}'")
         
         return selected_items
     
@@ -588,6 +700,40 @@ class SeedSelector:
         selected_items = [s[0] for s in seeds[:max_seeds]]
         
         return selected_items
+
+    @staticmethod
+    def select_personalized_seeds_with_cold_start(
+        eligible_items: List[Item],
+        target_keywords: Set[str],
+        target_category: Optional[str],
+        target_course: Optional[str],
+        target_year: Optional[str]
+    ) -> List[Item]:
+        """
+        Select seeds for cold-start users with deterministic sorting.
+
+        Priority: attribute match > keyword score > item_id
+
+        Args:
+            eligible_items: List of eligible items
+            target_keywords: Target keyword set
+            target_category: Target category
+            target_course: Target course
+            target_year: Target year
+
+        Returns:
+            List of selected seeds (max 3 items)
+        """
+        def sort_key(item):
+            course_match = 1 if target_course and AttributeNormalizer.normalize_course(item.course) == target_course else 0
+            year_match = 1 if target_year and item.year == target_year else 0
+            category_match = 1 if target_category and AttributeNormalizer.normalize_category(item.category) == target_category else 0
+            item_keywords = TextNormalizer.normalize_and_tokenize(item.get_combined_text())
+            keyword_score = len(target_keywords & item_keywords) / len(target_keywords) if target_keywords else 0
+            return (-course_match, -year_match, -category_match, -keyword_score, item.id)
+
+        sorted_items = sorted(eligible_items, key=sort_key)
+        return sorted_items[:3]
 
 
 class GraphBuilder:
@@ -742,6 +888,97 @@ class GraphBuilder:
         )
 
 
+class DiversitySelector:
+    """Diversity-aware recommendation selection (experimental)."""
+
+    @staticmethod
+    def select_diverse_recommendations(
+        candidates: List[Tuple[Item, float]],
+        top_k: int,
+        relevance_threshold: float = 0.2,
+        target_category: Optional[str] = None
+    ) -> List[Tuple[Item, float]]:
+        """
+        Iterative greedy selection with diversity penalties.
+        Returns (item, original_heuristic_score).
+
+        Args:
+            candidates: List of (item, heuristic_score)
+            top_k: Number of final recommendations
+            relevance_threshold: Minimum score to apply diversity penalties (experimental)
+            target_category: Target category from user interaction (skip diversity penalty for this category)
+
+        Returns:
+            List of (item, original_heuristic_score) for top_k diverse recommendations
+        """
+        if not candidates:
+            return []
+
+        # Sort by original heuristic score
+        sorted_candidates = sorted(candidates, key=lambda x: -x[1])
+
+        # Take top 2× top_k for diversity selection pool
+        pool_size = min(len(sorted_candidates), top_k * 2)
+        pool = sorted_candidates[:pool_size]
+
+        if len(pool) <= top_k:
+            return pool[:top_k]
+
+        selected = []
+        selected_ids = set()
+        remaining = pool.copy()
+
+        while len(selected) < top_k and remaining:
+            best_candidate = None
+            best_adjusted_score = -float('inf')
+
+            # Calculate adjusted scores for remaining candidates
+            for item, original_score in remaining:
+                if item.id in selected_ids:
+                    continue
+
+                # Calculate diversity penalties based on already-selected items
+                category_count = sum(1 for s_item, _ in selected if s_item.category == item.category)
+                type_count = sum(1 for s_item, _ in selected if s_item.type == item.type)
+
+                # Skip category penalty if this is the target_category (user explicitly wants this category)
+                if target_category and AttributeNormalizer.normalize_category(item.category) == target_category:
+                    category_penalty = 0.0
+                else:
+                    category_penalty = 0.05 * category_count
+
+                type_penalty = 0.03 * type_count
+
+                # Similarity penalty with already-selected items
+                similarity_penalty = 0.0
+                item_keywords = TextNormalizer.normalize_and_tokenize(item.get_combined_text())
+                for s_item, _ in selected:
+                    s_keywords = TextNormalizer.normalize_and_tokenize(s_item.get_combined_text())
+                    jaccard = GraphBuilder.calculate_jaccard_similarity(item_keywords, s_keywords)
+                    similarity_penalty = max(similarity_penalty, 0.1 * jaccard)
+
+                # Only apply penalties if score is above relevance threshold
+                if original_score >= relevance_threshold:
+                    adjusted_score = original_score - category_penalty - type_penalty - similarity_penalty
+                else:
+                    adjusted_score = original_score
+
+                # Track best candidate
+                if adjusted_score > best_adjusted_score:
+                    best_adjusted_score = adjusted_score
+                    best_candidate = (item, original_score)
+
+            if best_candidate:
+                selected.append(best_candidate)
+                selected_ids.add(best_candidate[0].id)
+                # Remove from remaining using item ID
+                remaining = [(item, score) for item, score in remaining if item.id != best_candidate[0].id]
+            else:
+                break
+
+        return selected
+
+
 class GBFSRecommender:
     """
     Greedy Best-First Search Recommender.
@@ -763,6 +1000,9 @@ class GBFSRecommender:
         user_interest: str,
         search_history: Optional[str] = None,
         viewed_items: Optional[str] = None,
+        saved_items: Optional[List[dict]] = None,
+        search_history_structured: Optional[List[dict]] = None,
+        viewed_items_structured: Optional[List[dict]] = None,
         user_course: Optional[str] = None,
         user_year: Optional[str] = None,
         user_id: Optional[str] = None,
@@ -772,55 +1012,160 @@ class GBFSRecommender:
     ) -> Tuple[List[Recommendation], SearchStats]:
         """
         Generate recommendations using GBFS.
-        
+
         Args:
             user_interest: Text describing what the user is currently looking for
-            search_history: Recent search queries
-            viewed_items: Recently viewed item details
+            search_history: Recent search queries (legacy string format)
+            viewed_items: Recently viewed item details (legacy string format)
+            saved_items: List of saved item records with id, title, description, category, course, year, type
+            search_history_structured: Structured search history records (preferred over legacy string)
+            viewed_items_structured: Structured viewed item records (preferred over legacy string)
             user_course: User's course
             user_year: User's year level
             user_id: User's ID to exclude their own items
             preferred_type: Preferred listing type
             top_k: Number of recommendations to return
             exclude_item_ids: List of item IDs to exclude
-            
+
         Returns:
             Tuple of (list of recommendations, search statistics)
         """
         start_time = time.perf_counter()
         stats = SearchStats()
+
+        logger.info("=== DEBUG: GBFS recommend() processing ===")
+        logger.info(f"user_interest: '{user_interest}'")
+        logger.info(f"search_history: '{search_history}'")
+        logger.info(f"viewed_items: '{viewed_items}'")
+        logger.info(f"saved_items count: {len(saved_items) if saved_items else 0}")
+        logger.info(f"search_history_structured count: {len(search_history_structured) if search_history_structured else 0}")
+        logger.info(f"viewed_items_structured count: {len(viewed_items_structured) if viewed_items_structured else 0}")
+
+        # Build separate keyword sets for weighted scoring
+        # Prefer structured records if available, otherwise use legacy strings
+        saved_keywords = set()
+        if saved_items:
+            for saved_item in saved_items:
+                text = f"{saved_item.get('title', '')} {saved_item.get('description', '')} {saved_item.get('category', '')}"
+                saved_keywords.update(TextNormalizer.normalize_and_tokenize(text))
         
-        # Build target
+        logger.info(f"saved_keywords: {saved_keywords}")
+
+        # Process structured search history if available
+        if search_history_structured:
+            search_keywords = set()
+            for record in search_history_structured:
+                # For search records, use the query field
+                query = record.get('query', '')
+                if query:
+                    search_keywords.update(TextNormalizer.normalize_and_tokenize(query))
+        else:
+            # Fall back to legacy string format
+            search_keywords = TextNormalizer.normalize_and_tokenize(search_history or '')
+        
+        logger.info(f"search_keywords: {search_keywords}")
+
+        # Process structured viewed items if available
+        if viewed_items_structured:
+            # Build keyword sets per viewed item to avoid dilution
+            viewed_keyword_sets = []
+            for i, record in enumerate(viewed_items_structured):
+                text = f"{record.get('title', '')} {record.get('description', '')} {record.get('category', '')}"
+                keywords = TextNormalizer.normalize_and_tokenize(text)
+                logger.info(f"viewed_structured[{i}]: category='{record.get('category')}', keywords={keywords}")
+                if keywords:
+                    viewed_keyword_sets.append(keywords)
+            # Combine all viewed keywords for legacy compatibility
+            viewed_keywords = set().union(*viewed_keyword_sets) if viewed_keyword_sets else set()
+        else:
+            # Fall back to legacy string format
+            viewed_keywords = TextNormalizer.normalize_and_tokenize(viewed_items or '')
+            viewed_keyword_sets = [viewed_keywords] if viewed_keywords else []
+        
+        logger.info(f"viewed_keywords (union): {viewed_keywords}")
+        logger.info(f"viewed_keyword_sets count: {len(viewed_keyword_sets)}")
+
+        # Combined for target text (category extraction)
         target_text = f"{user_interest} {search_history or ''} {viewed_items or ''}"
         target_keywords = TextNormalizer.normalize_and_tokenize(target_text)
         
-        # Extract target category from keywords if present
+        logger.info(f"target_keywords: {target_keywords}")
+
+        # Extract target category from structured records if available
         target_category = None
-        for keyword in target_keywords:
-            norm_keyword = AttributeNormalizer.normalize_category(keyword)
-            if norm_keyword in CATEGORY_ALIASES.values():
-                target_category = norm_keyword
-                break
+        category_counts = {}
         
+        # Count categories from structured viewed items
+        if viewed_items_structured:
+            for record in viewed_items_structured:
+                category = record.get('category')
+                if category:
+                    norm_category = AttributeNormalizer.normalize_category(category)
+                    if norm_category:
+                        category_counts[norm_category] = category_counts.get(norm_category, 0) + 1
+        
+        # Count categories from saved items
+        if saved_items:
+            for saved_item in saved_items:
+                category = saved_item.get('category')
+                if category:
+                    norm_category = AttributeNormalizer.normalize_category(category)
+                    if norm_category:
+                        category_counts[norm_category] = category_counts.get(norm_category, 0) + 1
+        
+        # If structured records provided category counts, use the most frequent
+        if category_counts:
+            target_category = max(category_counts, key=category_counts.get)
+        else:
+            # Fall back to keyword extraction from legacy strings
+            for keyword in target_keywords:
+                norm_keyword = AttributeNormalizer.normalize_category(keyword)
+                if norm_keyword in CATEGORY_ALIASES.values():
+                    target_category = norm_keyword
+                    break
+        
+        logger.info(f"category_counts: {category_counts}")
+        logger.info(f"target_category: {target_category}")
+
         target_course = AttributeNormalizer.normalize_course(user_course)
         target_year = AttributeNormalizer.normalize_year(user_year)
-        
+
+        # Detect cold-start: no interaction history
+        is_cold_start = (not target_keywords and not saved_keywords and
+                         not viewed_keywords and not search_keywords)
+
         # Preprocessing: Apply hard constraints
         preprocessing_start = time.perf_counter()
         eligible_items = self._apply_hard_constraints(
             self.items, user_id, preferred_type, exclude_item_ids, None, None
         )
-        
+
         if not eligible_items:
             stats.preprocessing_time = time.perf_counter() - preprocessing_start
             stats.total_time = time.perf_counter() - start_time
             return [], stats
-        
+
         # Preprocessing: Select seeds
-        seeds = SeedSelector.select_personalized_seeds(
-            eligible_items, target_keywords, target_category, 
-            target_course, target_year
-        )
+        if is_cold_start:
+            if not target_course and not target_year:
+                # No profile, no history: return empty
+                stats.preprocessing_time = time.perf_counter() - preprocessing_start
+                stats.total_time = time.perf_counter() - start_time
+                return [], stats
+
+            seeds = SeedSelector.select_personalized_seeds_with_cold_start(
+                eligible_items, target_keywords, target_category,
+                target_course, target_year
+            )
+        else:
+            seeds = SeedSelector.select_personalized_seeds(
+                eligible_items, target_keywords, target_category,
+                target_course, target_year
+            )
+        
+        logger.info(f"seeds selected: {len(seeds)}")
+        for i, seed in enumerate(seeds[:5]):
+            logger.info(f"  seed[{i}]: id='{seed.id}', title='{seed.title}', category='{seed.category}'")
         
         if not seeds:
             stats.preprocessing_time = time.perf_counter() - preprocessing_start
@@ -839,21 +1184,45 @@ class GBFSRecommender:
         stats.graph_density = graph_stats.graph_density
         stats.graph_connected_component_count = graph_stats.connected_component_count
         
-        # Search execution
+        # Search execution - collect 2× candidates for diversity selection
         search_start = time.perf_counter()
         recommendations, component_restart_count, search_stats = self._gbfs_search(
-            adjacency, seeds, eligible_items, target_keywords, target_category,
-            target_course, target_year, top_k, "personalized"
+            adjacency, seeds, eligible_items, target_keywords, saved_keywords,
+            viewed_keywords, search_keywords, target_category, target_course,
+            target_year, top_k * 2, "personalized", viewed_keyword_sets
         )
+
+        # Convert Recommendations to (Item, float) tuples for diversity selection
+        candidates = [(rec.item, rec.similarity_score) for rec in recommendations]
+        
+        logger.info(f"=== DEBUG: Before diversity selection ===")
+        for i, (item, score) in enumerate(candidates[:10]):
+            logger.info(f"  candidate[{i}]: id='{item.id}', title='{item.title}', category='{item.category}', score={score:.4f}")
+
+        # Apply diversity selection (experimental)
+        diverse_candidates = DiversitySelector.select_diverse_recommendations(
+            candidates, top_k, relevance_threshold=0.2, target_category=target_category
+        )
+
+        # Convert back to Recommendation objects
+        diverse_recommendations = [
+            Recommendation(item=item, similarity_score=score, rank=i+1)
+            for i, (item, score) in enumerate(diverse_candidates)
+        ]
+        
+        logger.info(f"=== DEBUG: After diversity selection ===")
+        for i, rec in enumerate(diverse_recommendations[:10]):
+            logger.info(f"  diverse[{i}]: id='{rec.item.id}', title='{rec.item.title}', category='{rec.item.category}', score={rec.similarity_score:.4f}")
+
         stats.search_time = time.perf_counter() - search_start
         stats.component_restart_count = component_restart_count
         stats.nodes_generated = search_stats.nodes_generated
         stats.nodes_popped = search_stats.nodes_popped
         stats.unique_nodes_visited = search_stats.unique_nodes_visited
-        
+
         stats.total_time = time.perf_counter() - start_time
-        
-        return recommendations, stats
+
+        return diverse_recommendations, stats
     
     def recommend_similar_to_item(
         self,
@@ -930,8 +1299,8 @@ class GBFSRecommender:
         # Search execution
         search_start = time.perf_counter()
         recommendations, component_restart_count, search_stats = self._gbfs_search(
-            adjacency, seeds, eligible_items, reference_keywords, reference_category,
-            reference_course, reference_year, top_k, "similar"
+            adjacency, seeds, eligible_items, reference_keywords, set(), set(), set(),
+            reference_category, reference_course, reference_year, top_k, "similar"
         )
         stats.search_time = time.perf_counter() - search_start
         stats.component_restart_count = component_restart_count
@@ -1006,34 +1375,51 @@ class GBFSRecommender:
         seeds: List[Item],
         eligible_items: List[Item],
         target_keywords: Set[str],
+        saved_keywords: Set[str],
+        viewed_keywords: Set[str],
+        search_keywords: Set[str],
         target_category: Optional[str],
         target_course: Optional[str],
         target_year: Optional[str],
         top_k: int,
-        search_type: str
+        search_type: str,
+        viewed_keyword_sets: Optional[List[Set[str]]] = None
     ) -> Tuple[List[Recommendation], int, SearchStats]:
         """
         Execute GBFS search.
-        
+
         Uses priority queue ordered by heuristic score with deterministic tie-breaking:
         1. Higher heuristic score
         2. Higher keyword score
         3. Lower item ID (lexicographic)
-        
+
         Args:
             adjacency: Graph adjacency list
             seeds: Starting seed nodes
             eligible_items: All eligible items
             target_keywords: Target keyword set
+            saved_keywords: Saved item keywords
+            viewed_keywords: Viewed item keywords
+            search_keywords: Search history keywords
             target_category: Target category
             target_course: Target course
             target_year: Target year
             top_k: Number of goals to find
             search_type: "personalized" or "similar"
-            
+            viewed_keyword_sets: List of individual viewed item keyword sets
+
         Returns:
             Tuple of (recommendations, component_restart_count, search_stats)
         """
+        logger.info(f"=== DEBUG: _gbfs_search called ===")
+        logger.info(f"  seeds: {len(seeds)}")
+        logger.info(f"  eligible_items: {len(eligible_items)}")
+        logger.info(f"  target_category: {target_category}")
+        logger.info(f"  target_course: {target_course}")
+        logger.info(f"  target_year: {target_year}")
+        logger.info(f"  viewed_keyword_sets count: {len(viewed_keyword_sets) if viewed_keyword_sets else 0}")
+        logger.info(f"  search_type: {search_type}")
+        logger.info("=== END DEBUG _gbfs_search ===")
         # Initialize
         priority_queue = []
         visited: Set[str] = set()  # Use item_id for visited
@@ -1077,25 +1463,33 @@ class GBFSRecommender:
                     )
                     
                     if search_type == "personalized":
-                        h = HeuristicCalculator.calculate_personalized_heuristic(
-                            item_keywords, target_keywords, target_category,
-                            current_state.category, target_course, current_state.course,
-                            target_year, current_state.year
+                        keyword_score = HeuristicCalculator.calculate_weighted_keyword_score(
+                            item_keywords, saved_keywords, viewed_keywords, search_keywords, viewed_keyword_sets
                         )
                         category_score = 1.0 if (
-                            target_category and 
+                            target_category and
                             AttributeNormalizer.normalize_category(current_state.category) == target_category
                         ) else 0.0
                         course_score = 1.0 if (
-                            target_course and 
+                            target_course and
                             AttributeNormalizer.normalize_course(current_state.course) == target_course
                         ) else 0.0
                         year_score = 1.0 if (target_year and current_state.year == target_year) else 0.0
                         
+                        h = HeuristicCalculator.calculate_personalized_heuristic(
+                            item_keywords, saved_keywords, viewed_keywords, search_keywords,
+                            target_category, current_state.category, target_course,
+                            current_state.course, target_year, current_state.year, viewed_keyword_sets
+                        )
+
                         is_relevant = RelevanceChecker.is_personalized_relevant(
                             h * 0.6 / 0.6 if h > 0 else 0,  # keyword_score approximation
                             category_score, course_score, year_score
                         )
+                        
+                        # Log heuristic calculation for first few items
+                        if len(goal_list) < 5 or stats.nodes_popped < 10:
+                            logger.info(f"  heuristic for '{current_state.title}' (id={current_state.id}): keyword={keyword_score:.4f}, category={category_score:.4f}, course={course_score:.4f}, year={year_score:.4f}, h={h:.4f}, relevant={is_relevant}")
                     else:  # similar
                         h = HeuristicCalculator.calculate_similar_heuristic(
                             item_keywords, target_keywords, target_course,
@@ -1131,9 +1525,9 @@ class GBFSRecommender:
                         
                         if search_type == "personalized":
                             neighbor_h = HeuristicCalculator.calculate_personalized_heuristic(
-                                neighbor_keywords, target_keywords, target_category,
-                                neighbor.category, target_course, neighbor.course,
-                                target_year, neighbor.year
+                                neighbor_keywords, saved_keywords, viewed_keywords, search_keywords,
+                                target_category, neighbor.category, target_course,
+                                neighbor.course, target_year, neighbor.year, viewed_keyword_sets
                             )
                         else:
                             neighbor_h = HeuristicCalculator.calculate_similar_heuristic(
@@ -1161,8 +1555,21 @@ class GBFSRecommender:
             if not unvisited_items:
                 break
             
-            # Select lowest-ID unvisited item as new component root
-            new_root = min(unvisited_items, key=lambda x: x.id)
+            # Prioritize category-matched items for component restart when target_category is set
+            if target_category and search_type == "personalized":
+                category_matched_unvisited = [
+                    item for item in unvisited_items
+                    if AttributeNormalizer.normalize_category(item.category) == target_category
+                ]
+                if category_matched_unvisited:
+                    # Select lowest-ID category-matched item as new component root
+                    new_root = min(category_matched_unvisited, key=lambda x: x.id)
+                else:
+                    # Fall back to lowest-ID unvisited item
+                    new_root = min(unvisited_items, key=lambda x: x.id)
+            else:
+                # Select lowest-ID unvisited item as new component root
+                new_root = min(unvisited_items, key=lambda x: x.id)
             component_restart_count += 1
             
             # Calculate heuristic for new root
@@ -1172,9 +1579,9 @@ class GBFSRecommender:
             
             if search_type == "personalized":
                 root_h = HeuristicCalculator.calculate_personalized_heuristic(
-                    root_keywords, target_keywords, target_category,
-                    new_root.category, target_course, new_root.course,
-                    target_year, new_root.year
+                    root_keywords, saved_keywords, viewed_keywords, search_keywords,
+                    target_category, new_root.category, target_course,
+                    new_root.course, target_year, new_root.year, viewed_keyword_sets
                 )
             else:
                 root_h = HeuristicCalculator.calculate_similar_heuristic(
@@ -1215,9 +1622,9 @@ class GBFSRecommender:
                     
                     if search_type == "personalized":
                         h = HeuristicCalculator.calculate_personalized_heuristic(
-                            item_keywords, target_keywords, target_category,
-                            current_state.category, target_course, current_state.course,
-                            target_year, current_state.year
+                            item_keywords, saved_keywords, viewed_keywords, search_keywords,
+                            target_category, current_state.category, target_course,
+                            current_state.course, target_year, current_state.year, viewed_keyword_sets
                         )
                         category_score = 1.0 if (
                             target_category and 
@@ -1267,9 +1674,9 @@ class GBFSRecommender:
                             
                             if search_type == "personalized":
                                 neighbor_h = HeuristicCalculator.calculate_personalized_heuristic(
-                                    neighbor_keywords, target_keywords, target_category,
-                                    neighbor.category, target_course, neighbor.course,
-                                    target_year, neighbor.year
+                                    neighbor_keywords, saved_keywords, viewed_keywords, search_keywords,
+                                    target_category, neighbor.category, target_course,
+                                    neighbor.course, target_year, neighbor.year
                                 )
                             else:
                                 neighbor_h = HeuristicCalculator.calculate_similar_heuristic(
@@ -1488,9 +1895,9 @@ class BFSRecommender:
                     
                     if search_type == "personalized":
                         h = HeuristicCalculator.calculate_personalized_heuristic(
-                            item_keywords, target_keywords, target_category,
-                            current_state.category, target_course, current_state.course,
-                            target_year, current_state.year
+                            item_keywords, saved_keywords, viewed_keywords, search_keywords,
+                            target_category, current_state.category, target_course,
+                            current_state.course, target_year, current_state.year, viewed_keyword_sets
                         )
                         category_score = 1.0 if (
                             target_category and 
@@ -1564,9 +1971,9 @@ class BFSRecommender:
                     
                     if search_type == "personalized":
                         h = HeuristicCalculator.calculate_personalized_heuristic(
-                            item_keywords, target_keywords, target_category,
-                            current_state.category, target_course, current_state.course,
-                            target_year, current_state.year
+                            item_keywords, saved_keywords, viewed_keywords, search_keywords,
+                            target_category, current_state.category, target_course,
+                            current_state.course, target_year, current_state.year, viewed_keyword_sets
                         )
                         category_score = 1.0 if (
                             target_category and 
