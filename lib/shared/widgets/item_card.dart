@@ -78,7 +78,14 @@ class ItemCard extends StatelessWidget {
   final Item item;
   final VoidCallback onTap;
   final VoidCallback onToggleSave;
-  const ItemCard({super.key, required this.item, required this.onTap, required this.onToggleSave});
+  final double photoHeight;
+  const ItemCard({
+    super.key,
+    required this.item,
+    required this.onTap,
+    required this.onToggleSave,
+    this.photoHeight = 136,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -98,15 +105,17 @@ class ItemCard extends StatelessWidget {
               onTap: onTap,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
                 children: [
                   Padding(
                     padding: const EdgeInsets.all(8),
-                    child: ItemPhoto(item, height: 136, radius: 14, iconSize: 48),
+                    child: ItemPhoto(item, height: photoHeight, radius: 14, iconSize: 48),
                   ),
                   Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
                       children: [
                         Text(item.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: text.titleMedium?.copyWith(color: AppColors.ink)),
                         Text(

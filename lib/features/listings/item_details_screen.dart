@@ -4,12 +4,19 @@ import '../../models/item.dart';
 import '../../shared/widgets/content_width.dart';
 import '../../shared/widgets/item_card.dart';
 import '../../shared/widgets/type_tag.dart';
+import '../../services/auth_service.dart';
 import '../../services/chat_service.dart';
 import '../../services/items_service.dart';
+import '../../services/recommendation_service.dart';
+import '../../services/user_history_service.dart';
 import '../messages/chat_screen.dart';
 
-void openItemDetails(BuildContext context, Item item) =>
-    Navigator.push(context, MaterialPageRoute(builder: (_) => ItemDetailsScreen(item: item)));
+void openItemDetails(BuildContext context, Item item) {
+  // Record the view in user history
+  userHistoryService.recordView(item);
+  // Navigate to item details
+  Navigator.push(context, MaterialPageRoute(builder: (_) => ItemDetailsScreen(item: item)));
+}
 
 /// Used by every heart button, so a failed save always tells the user.
 Future<void> toggleSave(BuildContext context, Item item) async {
@@ -18,9 +25,54 @@ Future<void> toggleSave(BuildContext context, Item item) async {
   if (error != null) messenger.showSnackBar(SnackBar(content: Text(error)));
 }
 
-class ItemDetailsScreen extends StatelessWidget {
+class ItemDetailsScreen extends StatefulWidget {
   final Item item;
   const ItemDetailsScreen({super.key, required this.item});
+
+  @override
+  State<ItemDetailsScreen> createState() => _ItemDetailsScreenState();
+}
+
+class _ItemDetailsScreenState extends State<ItemDetailsScreen> {
+  List<Recommendation> _similarItems = [];
+  bool _loadingSimilarItems = false;
+  String? _similarItemsError;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSimilarItems();
+  }
+
+  Future<void> _loadSimilarItems() async {
+    setState(() {
+      _loadingSimilarItems = true;
+      _similarItemsError = null;
+    });
+
+    try {
+      final similarItems = await recommendationService.getSimilarItems(
+        referenceItemId: widget.item.id,
+        userId: authService.profile?.id,
+        topK: 5,
+        marketplaceItems: itemsService.items,
+      );
+
+      if (mounted) {
+        setState(() {
+          _similarItems = similarItems;
+          _loadingSimilarItems = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _similarItemsError = e.toString();
+          _loadingSimilarItems = false;
+        });
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -31,11 +83,11 @@ class ItemDetailsScreen extends StatelessWidget {
       builder: (context, _) => Scaffold(
         appBar: AppBar(
           actions: [
-            if (!item.mine)
+            if (!widget.item.mine)
               IconButton(
-                tooltip: item.saved ? 'Remove from saved' : 'Save item',
-                icon: Icon(item.saved ? Icons.favorite : Icons.favorite_border, color: item.saved ? AppColors.danger : AppColors.ink),
-                onPressed: () => toggleSave(context, item),
+                tooltip: widget.item.saved ? 'Remove from saved' : 'Save item',
+                icon: Icon(widget.item.saved ? Icons.favorite : Icons.favorite_border, color: widget.item.saved ? AppColors.danger : AppColors.ink),
+                onPressed: () => toggleSave(context, widget.item),
               ),
           ],
         ),
@@ -44,28 +96,28 @@ class ItemDetailsScreen extends StatelessWidget {
           child: ListView(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
             children: [
-              ExcludeSemantics(child: ItemPhoto(item, height: 220, radius: 24, iconSize: 96)),
+              ExcludeSemantics(child: ItemPhoto(widget.item, height: 220, radius: 24, iconSize: 96)),
               const SizedBox(height: 16),
-              Semantics(header: true, child: Text(item.title, style: text.headlineSmall?.copyWith(fontWeight: FontWeight.w900))),
+              Semantics(header: true, child: Text(widget.item.title, style: text.headlineSmall?.copyWith(fontWeight: FontWeight.w900))),
               const SizedBox(height: 4),
-              Text(item.priceLabel, style: text.titleLarge?.copyWith(fontWeight: FontWeight.w800)),
+              Text(widget.item.priceLabel, style: text.titleLarge?.copyWith(fontWeight: FontWeight.w800)),
               const SizedBox(height: 10),
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
                 children: [
-                  TypeTag(item),
-                  Chip(label: Text(item.condition), backgroundColor: container),
-                  Chip(label: Text(item.category), backgroundColor: container),
-                  Chip(label: Text('${item.course} ${item.year}'), backgroundColor: container),
+                  TypeTag(widget.item),
+                  Chip(label: Text(widget.item.condition), backgroundColor: container),
+                  Chip(label: Text(widget.item.category), backgroundColor: container),
+                  Chip(label: Text('${widget.item.course} ${widget.item.year}'), backgroundColor: container),
                 ],
               ),
               const SizedBox(height: 16),
-              Text(item.description, style: text.bodyLarge?.copyWith(height: 1.4)),
-              if (item.swapFor != null) ...[
+              Text(widget.item.description, style: text.bodyLarge?.copyWith(height: 1.4)),
+              if (widget.item.swapFor != null) ...[
                 const SizedBox(height: 12),
                 Text('Looking for in return', style: text.titleSmall),
-                Text(item.swapFor!, style: text.bodyLarge),
+                Text(widget.item.swapFor!, style: text.bodyLarge),
               ],
               const SizedBox(height: 20),
               Container(
@@ -77,7 +129,7 @@ class ItemDetailsScreen extends StatelessWidget {
                       child: CircleAvatar(
                         backgroundColor: AppColors.marigold,
                         // Owners with no name yet would crash on [0], so show "?" instead.
-                        child: Text(item.ownerName.trim().isEmpty ? '?' : item.ownerName.trim()[0].toUpperCase(), style: const TextStyle(fontWeight: FontWeight.w900, color: AppColors.ink)),
+                        child: Text(widget.item.ownerName.trim().isEmpty ? '?' : widget.item.ownerName.trim()[0].toUpperCase(), style: const TextStyle(fontWeight: FontWeight.w900, color: AppColors.ink)),
                       ),
                     ),
                     const SizedBox(width: 12),
@@ -85,24 +137,78 @@ class ItemDetailsScreen extends StatelessWidget {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(item.ownerName.trim().isEmpty ? 'Unknown owner' : item.ownerName, style: text.titleMedium?.copyWith(color: AppColors.ink)),
-                          Text(item.ownerInfo, style: text.bodySmall?.copyWith(color: AppColors.inkMuted)),
+                          Text(widget.item.ownerName.trim().isEmpty ? 'Unknown owner' : widget.item.ownerName, style: text.titleMedium?.copyWith(color: AppColors.ink)),
+                          Text(widget.item.ownerInfo, style: text.bodySmall?.copyWith(color: AppColors.inkMuted)),
                         ],
                       ),
                     ),
                   ],
                 ),
               ),
+              const SizedBox(height: 32),
+              // Similar Items Section
+              _buildSimilarItemsSection(context, text),
             ],
           ),
         ),
         bottomNavigationBar: SafeArea(
           child: Padding(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-            child: _Actions(item: item),
+            child: _Actions(item: widget.item),
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildSimilarItemsSection(BuildContext context, TextTheme text) {
+    if (_loadingSimilarItems) {
+      return const Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('Similar Items', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+          SizedBox(height: 12),
+          Center(child: CircularProgressIndicator()),
+        ],
+      );
+    }
+
+    if (_similarItemsError != null) {
+      return const SizedBox.shrink(); // Hide section on error
+    }
+
+    if (_similarItems.isEmpty) {
+      return const SizedBox.shrink(); // Hide section if no similar items
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('Similar Items', style: text.titleLarge?.copyWith(fontWeight: FontWeight.bold)),
+        const SizedBox(height: 12),
+        SizedBox(
+          height: 200,
+          child: ListView.builder(
+            scrollDirection: Axis.horizontal,
+            itemCount: _similarItems.length,
+            itemBuilder: (context, index) {
+              final rec = _similarItems[index];
+              return Padding(
+                padding: const EdgeInsets.only(right: 12),
+                child: SizedBox(
+                  width: 160,
+                  child: ItemCard(
+                    item: rec.item,
+                    onTap: () => openItemDetails(context, rec.item),
+                    onToggleSave: () => toggleSave(context, rec.item),
+                    photoHeight: 120,
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
     );
   }
 }
